@@ -70,6 +70,7 @@ class RemoteNotificationListener : NotificationListenerService() {
                 buffer.removeFirst()
             }
             buffer.addLast(entry)
+            _recentNotifications.value = buffer.toList()
         }
 
         liveCallback?.invoke(entry)
@@ -79,6 +80,9 @@ class RemoteNotificationListener : NotificationListenerService() {
         private const val MAX_ENTRIES = 200
         private val lock = Any()
         private val buffer = ArrayDeque<NotifEntry>(MAX_ENTRIES)
+
+        private val _recentNotifications = kotlinx.coroutines.flow.MutableStateFlow<List<NotifEntry>>(emptyList())
+        val recentNotifications: kotlinx.coroutines.flow.StateFlow<List<NotifEntry>> = _recentNotifications
 
         @Volatile
         var isConnected: Boolean = false

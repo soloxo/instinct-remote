@@ -8,15 +8,27 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
+import kotlin.math.roundToInt
 
 /**
- * AccessibilityService used for UI tree inspection, gesture dispatch (tap, swipe),
- * navigation key actions, and setting text into editable nodes.
+ * AccessibilityService providing:
+ *  - Stable-ID UI tree dump (dump_ui) & flat clickable dump (dump_clickable)
+ *  - wait_for_idle, tap_node, set_text_on_node, tap_text, set_text_by_label
+ *  - scroll_to_text, scroll_by, back_until, long_press, long_press_text, drag
+ *  - Gesture dispatch (tap, swipe), text setting, navigation keys, foreground tracking
  */
 class InputAccessibilityService : AccessibilityService() {
+
+    private data class IndexedNode(
+        val id: String,
+        val indexPath: String,
+        val node: AccessibilityNodeInfo
+    )
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -43,8 +55,106 @@ class InputAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    fun getForegroundPackage(): String {
+        val rootPkg = try {
+            rootInActiveWindow?.let { root ->
+                val p = root.packageName?.toString()
+                @Suppress("DEPRECATION")
+                root.recycle()
+                p
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        return rootPkg?.takeIf { it.isNotBlank() } ?: currentForegroundPackage
+    }
+
     // -------------------------------------------------------------------------
-    // UI Tree Inspection & Node Matching
+    // Stable Node ID = first 12 hex chars of SHA-256(viewIdResourceName|className|indexPath)
+    // -------------------------------------------------------------------------
+
+    private fun computeStableNodeId(
+        viewId: String,
+        className: String,
+        indexPath: String
+    ): String {
+        val input = "$viewId|$className|$indexPath"
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.take(6).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun collectIndexedNodes(root: AccessibilityNodeInfo): MutableList<IndexedNode> {
+        val list = mutableListOf<IndexedNode>()
+        fun walk(node: AccessibilityNodeInfo, path: String) {
+            if (list.size >= MAX_UI_NODES * 2) return
+            val viewId = node.viewIdResourceName ?: ""
+            val cls = node.className?.toString() ?: ""
+            val id = computeStableNodeId(viewId, cls, path)
+            list.add(IndexedNode(id, path, node))
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child, "$path/$i")
+            }
+        }
+        walk(root, "0")
+        return list
+    }
+
+    private fun recycleIndexed(nodes: List<IndexedNode>) {
+        nodes.forEach {
+            try {
+                @Suppress("DEPRECATION")
+                it.node.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun computeTreeSignature(): String {
+        val root = rootInActiveWindow ?: return "empty"
+        val nodes = collectIndexedNodes(root)
+        return try {
+            val sb = StringBuilder(4096)
+            val rect = Rect()
+            for (item in nodes.take(MAX_UI_NODES)) {
+                item.node.getBoundsInScreen(rect)
+                sb.append(item.id).append(':')
+                    .append(item.node.text?.toString() ?: "").append(':')
+                    .append(rect.left).append(',').append(rect.top).append(',')
+                    .append(rect.right).append(',').append(rect.bottom).append(';')
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(sb.toString().toByteArray(Charsets.UTF_8))
+            digest.joinToString("") { "%02x".format(it) }
+        } finally {
+            recycleIndexed(nodes)
+        }
+    }
+
+    suspend fun waitForIdle(quietMs: Long = 300L, maxMs: Long = 3000L): JSONObject {
+        val qMs = quietMs.coerceIn(50L, 5_000L)
+        val mMs = maxMs.coerceIn(qMs, 15_000L)
+        val start = System.currentTimeMillis()
+        var prevSig = computeTreeSignature()
+        while (System.currentTimeMillis() - start < mMs) {
+            delay(qMs)
+            val currSig = computeTreeSignature()
+            if (currSig == prevSig) {
+                return JSONObject().apply {
+                    put("idle", true)
+                    put("waitedMs", System.currentTimeMillis() - start)
+                }
+            }
+            prevSig = currSig
+        }
+        return JSONObject().apply {
+            put("idle", false)
+            put("waitedMs", System.currentTimeMillis() - start)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // UI Tree Dump & Clickable Dump
     // -------------------------------------------------------------------------
 
     fun dumpUiTree(): JSONObject {
@@ -55,7 +165,7 @@ class InputAccessibilityService : AccessibilityService() {
         var estimatedBytes = 0
         var truncated = false
 
-        fun buildNode(node: AccessibilityNodeInfo): JSONObject? {
+        fun buildNode(node: AccessibilityNodeInfo, path: String): JSONObject? {
             if (nodeCount >= MAX_UI_NODES || estimatedBytes >= MAX_UI_BYTES) {
                 truncated = true
                 return null
@@ -75,8 +185,10 @@ class InputAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString() ?: ""
             val cls = node.className?.toString() ?: ""
             val resId = node.viewIdResourceName ?: ""
+            val stableId = computeStableNodeId(resId, cls, path)
 
             val obj = JSONObject().apply {
+                put("id", stableId)
                 put("text", text)
                 put("contentDescription", desc)
                 put("className", cls)
@@ -88,8 +200,7 @@ class InputAccessibilityService : AccessibilityService() {
                 put("focused", node.isFocused)
             }
 
-            // Approximate UTF-8 byte footprint to enforce the 200 KB cap cleanly.
-            estimatedBytes += 160 + text.length + desc.length + cls.length + resId.length
+            estimatedBytes += 180 + text.length + desc.length + cls.length + resId.length
 
             val childrenArr = JSONArray()
             for (i in 0 until node.childCount) {
@@ -99,7 +210,7 @@ class InputAccessibilityService : AccessibilityService() {
                 }
                 val child = node.getChild(i) ?: continue
                 try {
-                    val childJson = buildNode(child)
+                    val childJson = buildNode(child, "$path/$i")
                     if (childJson != null) {
                         childrenArr.put(childJson)
                     }
@@ -113,7 +224,7 @@ class InputAccessibilityService : AccessibilityService() {
         }
 
         return try {
-            val tree = buildNode(root) ?: JSONObject()
+            val tree = buildNode(root, "0") ?: JSONObject()
             JSONObject().apply {
                 put("nodeCount", nodeCount)
                 put("truncated", truncated)
@@ -125,50 +236,125 @@ class InputAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * Finds a node matching [query] by priority:
-     * 1. Exact text match
-     * 2. Exact contentDescription match
-     * 3. Prefix match on text or contentDescription
-     */
-    private fun collectAllNodes(root: AccessibilityNodeInfo): MutableList<AccessibilityNodeInfo> {
-        val list = mutableListOf<AccessibilityNodeInfo>()
-        fun walk(node: AccessibilityNodeInfo) {
-            if (list.size >= MAX_UI_NODES * 2) return
-            list.add(node)
-            for (i in 0 until node.childCount) {
-                val child = node.getChild(i) ?: continue
-                walk(child)
+    fun dumpClickable(): JSONObject {
+        val root = rootInActiveWindow
+            ?: throw IllegalStateException("No active window available for dump_clickable")
+        val nodes = collectIndexedNodes(root)
+        return try {
+            val arr = JSONArray()
+            val rect = Rect()
+            for (item in nodes) {
+                val n = item.node
+                if (!n.isClickable && !n.isEditable && !n.isFocused) continue
+                n.getBoundsInScreen(rect)
+                arr.put(JSONObject().apply {
+                    put("id", item.id)
+                    put("text", n.text?.toString() ?: "")
+                    put("desc", n.contentDescription?.toString() ?: "")
+                    put("className", n.className?.toString() ?: "")
+                    put("bounds", JSONObject().apply {
+                        put("l", rect.left)
+                        put("t", rect.top)
+                        put("r", rect.right)
+                        put("b", rect.bottom)
+                    })
+                    put("focused", n.isFocused)
+                    put("editable", n.isEditable)
+                })
+                if (arr.length() >= MAX_UI_NODES) break
             }
+            JSONObject().apply {
+                put("count", arr.length())
+                put("nodes", arr)
+            }
+        } finally {
+            recycleIndexed(nodes)
         }
-        walk(root)
-        return list
     }
 
-    private fun matchNode(
-        nodes: List<AccessibilityNodeInfo>,
+    // -------------------------------------------------------------------------
+    // Node-ID & Text-Based Actions (all wait for idle first)
+    // -------------------------------------------------------------------------
+
+    suspend fun tapNode(id: String): Result<JSONObject> {
+        waitForIdle(200L, 1500L)
+        val root = rootInActiveWindow
+            ?: return Result.failure(IllegalStateException("No active window"))
+        val nodes = collectIndexedNodes(root)
+        return try {
+            val item = nodes.firstOrNull { it.id == id }
+                ?: return Result.failure(IllegalStateException("Node '$id' is no longer present in the UI tree"))
+            val rect = Rect()
+            item.node.getBoundsInScreen(rect)
+            val cx = rect.centerX()
+            val cy = rect.centerY()
+            if (cx < 0 || cy < 0) {
+                return Result.failure(IllegalStateException("Node '$id' has invalid bounds"))
+            }
+            performTap(cx, cy).getOrThrow()
+            Result.success(JSONObject().apply {
+                put("id", id)
+                put("x", cx)
+                put("y", cy)
+            })
+        } finally {
+            recycleIndexed(nodes)
+        }
+    }
+
+    suspend fun setTextOnNode(id: String, value: String): Result<JSONObject> {
+        waitForIdle(200L, 1500L)
+        val root = rootInActiveWindow
+            ?: return Result.failure(IllegalStateException("No active window"))
+        val nodes = collectIndexedNodes(root)
+        return try {
+            val item = nodes.firstOrNull { it.id == id }
+                ?: return Result.failure(IllegalStateException("Node '$id' not found in UI tree"))
+            val node = item.node
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+            }
+            val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (!ok) {
+                return Result.failure(IllegalStateException("ACTION_SET_TEXT failed on node '$id'"))
+            }
+            node.refresh()
+            val verified = node.text?.toString() == value
+            Result.success(JSONObject().apply {
+                put("set", true)
+                put("verified", verified)
+                put("id", id)
+            })
+        } finally {
+            recycleIndexed(nodes)
+        }
+    }
+
+    private fun matchIndexedNode(
+        nodes: List<IndexedNode>,
         query: String,
         requireEditable: Boolean = false
-    ): AccessibilityNodeInfo? {
+    ): IndexedNode? {
         val q = query.trim()
         if (q.isEmpty()) return null
 
         fun eligible(n: AccessibilityNodeInfo): Boolean = !requireEditable || n.isEditable
 
         // 1. Exact text
-        nodes.firstOrNull { eligible(it) && (it.text?.toString()?.trim() == q) }?.let { return it }
-        nodes.firstOrNull { eligible(it) && (it.text?.toString()?.trim()?.equals(q, ignoreCase = true) == true) }?.let { return it }
+        nodes.firstOrNull { eligible(it.node) && (it.node.text?.toString()?.trim() == q) }?.let { return it }
+        nodes.firstOrNull { eligible(it.node) && (it.node.text?.toString()?.trim()?.equals(q, ignoreCase = true) == true) }?.let { return it }
 
         // 2. Exact contentDescription
-        nodes.firstOrNull { eligible(it) && (it.contentDescription?.toString()?.trim() == q) }?.let { return it }
-        nodes.firstOrNull { eligible(it) && (it.contentDescription?.toString()?.trim()?.equals(q, ignoreCase = true) == true) }?.let { return it }
+        nodes.firstOrNull { eligible(it.node) && (it.node.contentDescription?.toString()?.trim() == q) }?.let { return it }
+        nodes.firstOrNull { eligible(it.node) && (it.node.contentDescription?.toString()?.trim()?.equals(q, ignoreCase = true) == true) }?.let { return it }
 
-        // 3. Prefix match on text or contentDescription (or hintText if editable)
+        // 3. Prefix match
         nodes.firstOrNull {
-            eligible(it) && (
-                it.text?.toString()?.trim()?.startsWith(q, ignoreCase = true) == true ||
-                    it.contentDescription?.toString()?.trim()?.startsWith(q, ignoreCase = true) == true ||
-                    (requireEditable && it.hintText?.toString()?.trim()?.startsWith(q, ignoreCase = true) == true)
+            eligible(it.node) && (
+                it.node.text?.toString()?.trim()?.startsWith(q, ignoreCase = true) == true ||
+                    it.node.contentDescription?.toString()?.trim()?.startsWith(q, ignoreCase = true) == true ||
+                    (requireEditable && it.node.hintText?.toString()?.trim()?.startsWith(q, ignoreCase = true) == true)
                 )
         }?.let { return it }
 
@@ -177,31 +363,28 @@ class InputAccessibilityService : AccessibilityService() {
 
     fun isTextPresent(query: String): Boolean {
         val root = rootInActiveWindow ?: return false
-        val nodes = collectAllNodes(root)
+        val nodes = collectIndexedNodes(root)
         return try {
-            matchNode(nodes, query, requireEditable = false) != null
+            matchIndexedNode(nodes, query, requireEditable = false) != null
         } finally {
-            nodes.forEach {
-                @Suppress("DEPRECATION")
-                it.recycle()
-            }
+            recycleIndexed(nodes)
         }
     }
 
     suspend fun tapText(query: String): Result<JSONObject> {
+        waitForIdle(200L, 1500L)
         val root = rootInActiveWindow
             ?: return Result.failure(IllegalStateException("No active window"))
-        val nodes = collectAllNodes(root)
+        val nodes = collectIndexedNodes(root)
         try {
-            val target = matchNode(nodes, query, requireEditable = false)
+            val item = matchIndexedNode(nodes, query, requireEditable = false)
                 ?: return Result.failure(IllegalStateException("No UI node matching '$query'"))
-
+            val target = item.node
             val rect = Rect()
             target.getBoundsInScreen(rect)
             val cx = rect.centerX()
             val cy = rect.centerY()
 
-            // Try clicking the node itself or its nearest clickable ancestor first.
             var clicked = false
             if (target.isClickable) {
                 clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -230,34 +413,31 @@ class InputAccessibilityService : AccessibilityService() {
             }
 
             return Result.success(JSONObject().apply {
+                put("id", item.id)
                 put("matchedText", target.text?.toString() ?: "")
                 put("matchedDescription", target.contentDescription?.toString() ?: "")
                 put("x", cx)
                 put("y", cy)
             })
         } finally {
-            nodes.forEach {
-                @Suppress("DEPRECATION")
-                it.recycle()
-            }
+            recycleIndexed(nodes)
         }
     }
 
-    fun setTextByLabel(label: String, value: String): Result<Unit> {
+    suspend fun setTextByLabel(label: String, value: String): Result<Unit> {
+        waitForIdle(200L, 1500L)
         val root = rootInActiveWindow
             ?: return Result.failure(IllegalStateException("No active window"))
-        val nodes = collectAllNodes(root)
+        val nodes = collectIndexedNodes(root)
         try {
-            // First try matching an editable node directly by text/contentDescription/hint.
-            var editableTarget = matchNode(nodes, label, requireEditable = true)
+            var editableTarget = matchIndexedNode(nodes, label, requireEditable = true)?.node
 
-            // Fallback: find a label node and locate the nearest editable sibling/child or next editable node.
             if (editableTarget == null) {
-                val labelNode = matchNode(nodes, label, requireEditable = false)
-                if (labelNode != null) {
-                    val idx = nodes.indexOf(labelNode)
-                    editableTarget = nodes.drop(idx + 1).firstOrNull { it.isEditable }
-                        ?: nodes.firstOrNull { it.isEditable }
+                val labelItem = matchIndexedNode(nodes, label, requireEditable = false)
+                if (labelItem != null) {
+                    val idx = nodes.indexOf(labelItem)
+                    editableTarget = nodes.drop(idx + 1).firstOrNull { it.node.isEditable }?.node
+                        ?: nodes.firstOrNull { it.node.isEditable }?.node
                 }
             }
 
@@ -273,15 +453,208 @@ class InputAccessibilityService : AccessibilityService() {
             return if (ok) Result.success(Unit)
             else Result.failure(IllegalStateException("ACTION_SET_TEXT failed for label '$label'"))
         } finally {
-            nodes.forEach {
-                @Suppress("DEPRECATION")
-                it.recycle()
-            }
+            recycleIndexed(nodes)
         }
     }
 
     // -------------------------------------------------------------------------
-    // Gestures, Text, and Navigation Keys
+    // Back Until, Scroll To Text, Scroll By, Long Press, Drag
+    // -------------------------------------------------------------------------
+
+    suspend fun backUntil(text: String, maxBacks: Int = 5): JSONObject {
+        val limit = maxBacks.coerceIn(1, 20)
+        if (isTextPresent(text)) {
+            return JSONObject().apply {
+                put("found", true)
+                put("backs", 0)
+            }
+        }
+        var backs = 0
+        while (backs < limit) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            backs++
+            waitForIdle(250L, 1500L)
+            if (isTextPresent(text)) {
+                return JSONObject().apply {
+                    put("found", true)
+                    put("backs", backs)
+                }
+            }
+        }
+        return JSONObject().apply {
+            put("found", false)
+            put("backs", backs)
+        }
+    }
+
+    private fun findScrollContainerRect(): Pair<Rect, Pair<Int, Int>> {
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(1)
+        val screenH = dm.heightPixels.coerceAtLeast(1)
+        val fallback = Rect(0, (screenH * 0.12f).roundToInt(), screenW, (screenH * 0.84f).roundToInt())
+
+        val root = rootInActiveWindow ?: return fallback to (screenW to screenH)
+        val nodes = collectIndexedNodes(root)
+        return try {
+            val scrollable = nodes.firstOrNull { it.node.isScrollable && it.node.isFocused }
+                ?: nodes.firstOrNull { it.node.isScrollable }
+            if (scrollable != null) {
+                val r = Rect()
+                scrollable.node.getBoundsInScreen(r)
+                if (r.width() > 100 && r.height() > 150) {
+                    return r to (screenW to screenH)
+                }
+            }
+            fallback to (screenW to screenH)
+        } finally {
+            recycleIndexed(nodes)
+        }
+    }
+
+    suspend fun scrollBy(direction: String, amount: Double = 0.5): Result<JSONObject> {
+        val (rect, screen) = findScrollContainerRect()
+        val (screenW, screenH) = screen
+        val frac = amount.coerceIn(0.1, 0.85)
+        // Safety rule: never start a swipe in the bottom 15% of the screen (system nav gesture zone).
+        val maxSafeStartY = (screenH * 0.85).roundToInt()
+        val safeTop = rect.top.coerceAtLeast((screenH * 0.10).roundToInt())
+        val safeBottom = rect.bottom.coerceAtMost(maxSafeStartY)
+        val cx = rect.centerX().coerceIn(50, screenW - 50)
+        val cy = ((safeTop + safeBottom) / 2).coerceIn(safeTop, safeBottom)
+        val spanY = ((safeBottom - safeTop) * frac).roundToInt().coerceAtLeast(80)
+        val spanX = (rect.width() * frac).roundToInt().coerceAtLeast(80)
+
+        val (x1, y1, x2, y2) = when (direction.lowercase()) {
+            "down" -> {
+                val sy = (cy + spanY / 2).coerceAtMost(maxSafeStartY)
+                val ey = (sy - spanY).coerceAtLeast(safeTop)
+                intArrayOf(cx, sy, cx, ey)
+            }
+            "up" -> {
+                val sy = (cy - spanY / 2).coerceAtLeast(safeTop)
+                val ey = (sy + spanY).coerceAtMost(screenH - 50)
+                intArrayOf(cx, sy, cx, ey)
+            }
+            "right" -> {
+                val sx = (cx + spanX / 2).coerceAtMost(rect.right - 20)
+                val ex = (sx - spanX).coerceAtLeast(rect.left + 20)
+                intArrayOf(sx, cy.coerceAtMost(maxSafeStartY), ex, cy.coerceAtMost(maxSafeStartY))
+            }
+            "left" -> {
+                val sx = (cx - spanX / 2).coerceAtLeast(rect.left + 20)
+                val ex = (sx + spanX).coerceAtMost(rect.right - 20)
+                intArrayOf(sx, cy.coerceAtMost(maxSafeStartY), ex, cy.coerceAtMost(maxSafeStartY))
+            }
+            else -> return Result.failure(IllegalArgumentException("Invalid scroll direction: $direction"))
+        }
+
+        performSwipe(x1, y1, x2, y2, 350).getOrThrow()
+        waitForIdle(200L, 1200L)
+        return Result.success(JSONObject().apply {
+            put("scrolled", true)
+            put("direction", direction.lowercase())
+            put("amount", frac)
+        })
+    }
+
+    suspend fun scrollToText(
+        text: String,
+        maxSwipes: Int = 8,
+        direction: String = "down",
+        tap: Boolean = false
+    ): JSONObject {
+        val limit = maxSwipes.coerceIn(1, 25)
+        var swipes = 0
+
+        while (true) {
+            val root = rootInActiveWindow
+            if (root != null) {
+                val nodes = collectIndexedNodes(root)
+                val match = try {
+                    matchIndexedNode(nodes, text, requireEditable = false)?.let { item ->
+                        val rect = Rect()
+                        item.node.getBoundsInScreen(rect)
+                        Triple(item.id, rect.centerX(), rect.centerY())
+                    }
+                } finally {
+                    recycleIndexed(nodes)
+                }
+
+                if (match != null) {
+                    val (id, cx, cy) = match
+                    if (tap) {
+                        performTap(cx, cy)
+                    }
+                    return JSONObject().apply {
+                        put("found", true)
+                        put("swipes", swipes)
+                        put("id", id)
+                        put("x", cx)
+                        put("y", cy)
+                    }
+                }
+            }
+
+            if (swipes >= limit) {
+                return JSONObject().apply {
+                    put("found", false)
+                    put("swipes", swipes)
+                    put("id", "")
+                    put("x", -1)
+                    put("y", -1)
+                }
+            }
+
+            scrollBy(direction, 0.55).getOrThrow()
+            swipes++
+        }
+    }
+
+    suspend fun performLongPress(x: Int, y: Int, ms: Int = 600): Result<Unit> {
+        if (x < 0 || y < 0) {
+            return Result.failure(IllegalArgumentException("Coordinates must be non-negative"))
+        }
+        val duration = ms.coerceIn(300, 5_000).toLong()
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
+        return dispatchSingleStroke(stroke, duration + 3_000L)
+    }
+
+    suspend fun longPressText(query: String, ms: Int = 600): Result<JSONObject> {
+        waitForIdle(200L, 1500L)
+        val root = rootInActiveWindow
+            ?: return Result.failure(IllegalStateException("No active window"))
+        val nodes = collectIndexedNodes(root)
+        return try {
+            val item = matchIndexedNode(nodes, query, requireEditable = false)
+                ?: return Result.failure(IllegalStateException("No UI node matching '$query'"))
+            val rect = Rect()
+            item.node.getBoundsInScreen(rect)
+            val cx = rect.centerX()
+            val cy = rect.centerY()
+            performLongPress(cx, cy, ms).getOrThrow()
+            Result.success(JSONObject().apply {
+                put("id", item.id)
+                put("x", cx)
+                put("y", cy)
+            })
+        } finally {
+            recycleIndexed(nodes)
+        }
+    }
+
+    suspend fun performDrag(x1: Int, y1: Int, x2: Int, y2: Int, ms: Int = 500): Result<Unit> {
+        val duration = ms.coerceIn(100, 9_000).toLong()
+        val path = Path().apply {
+            moveTo(x1.toFloat(), y1.toFloat())
+            lineTo(x2.toFloat(), y2.toFloat())
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
+        return dispatchSingleStroke(stroke, duration + 3_000L)
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Gestures, Text, and Navigation Keys
     // -------------------------------------------------------------------------
 
     suspend fun performTap(x: Int, y: Int): Result<Unit> {

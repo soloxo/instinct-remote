@@ -3,13 +3,16 @@ package com.instinct.remote
 import android.content.Context
 import android.content.Intent
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
  * On-device human approval gate.
  * Holds a local-only token (never sent over the relay) and resolves ONLY when a
- * user physically taps Approve or Deny in ApprovalActivity.
+ * user physically taps Approve or Deny in ApprovalActivity or the Home Approval Inbox.
  */
 object ApprovalGate {
 
@@ -27,9 +30,13 @@ object ApprovalGate {
     )
 
     private val lock = Any()
-    @Volatile
-    var currentRequest: PendingRequest? = null
-        private set
+    private val pendingMap = LinkedHashMap<String, PendingRequest>()
+
+    private val _pendingRequests = MutableStateFlow<List<PendingRequest>>(emptyList())
+    val pendingRequests: StateFlow<List<PendingRequest>> = _pendingRequests.asStateFlow()
+
+    val currentRequest: PendingRequest?
+        get() = synchronized(lock) { pendingMap.values.lastOrNull() }
 
     suspend fun requestHumanApproval(
         context: Context,
@@ -41,12 +48,11 @@ object ApprovalGate {
         val token = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<Boolean>()
         val deadlineMs = System.currentTimeMillis() + clampedTimeout * 1000L
+        val req = PendingRequest(token, summary, actionPreview, deadlineMs, deferred)
 
         synchronized(lock) {
-            if (currentRequest != null) {
-                throw IllegalStateException("Another approval dialog is already active on the device")
-            }
-            currentRequest = PendingRequest(token, summary, actionPreview, deadlineMs, deferred)
+            pendingMap[token] = req
+            _pendingRequests.value = pendingMap.values.toList()
         }
 
         AppState.logCommand("APPROVAL_REQUEST: $summary (${clampedTimeout}s)")
@@ -55,7 +61,11 @@ object ApprovalGate {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(ApprovalActivity.EXTRA_TOKEN, token)
         }
-        context.startActivity(intent)
+        try {
+            context.startActivity(intent)
+        } catch (_: Throwable) {
+            // Even if background activity start is restricted, the item stays in the Approval Inbox.
+        }
 
         val result = try {
             withTimeoutOrNull(clampedTimeout * 1000L) {
@@ -63,9 +73,8 @@ object ApprovalGate {
             }
         } finally {
             synchronized(lock) {
-                if (currentRequest?.localToken == token) {
-                    currentRequest = null
-                }
+                pendingMap.remove(token)
+                _pendingRequests.value = pendingMap.values.toList()
             }
         }
 
@@ -86,12 +95,12 @@ object ApprovalGate {
     }
 
     /**
-     * Called exclusively by ApprovalActivity on a physical button tap.
+     * Called exclusively by ApprovalActivity or MainActivity's Approval Inbox on a physical tap.
      */
     fun resolveFromUi(localToken: String, approved: Boolean) {
         synchronized(lock) {
-            val req = currentRequest ?: return
-            if (req.localToken == localToken && !req.deferred.isCompleted) {
+            val req = pendingMap[localToken] ?: return
+            if (!req.deferred.isCompleted) {
                 req.deferred.complete(approved)
             }
         }

@@ -2,6 +2,86 @@
 <resources>
     <string name="app_name">Instinct Remote</string>
     <string name="accessibility_service_label">Instinct Remote Input</string>
-    <string name="accessibility_service_description">Allows Instinct Remote to inspect the visible UI tree, dispatch tap/swipe gestures, and set text into input fields on remote operator command.</string>
+    <string name="accessibility_service_description">Allows Instinct Remote to inspect the visible UI tree, dispatch gestures, scroll, and set text into input fields on remote operator command.</string>
     <string name="notification_listener_label">Instinct Remote Notifications</string>
+
+    <!-- Bottom navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_macros">Macros</string>
+    <string name="nav_log">Log</string>
+
+    <!-- Top bar & status -->
+    <string name="settings">Settings</string>
+    <string name="start_service">Start</string>
+    <string name="stop_service">Stop</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_disconnected">Disconnected</string>
+    <string name="tap_to_refresh">Tap card to refresh status</string>
+    <string name="accessibility_disabled_banner">Accessibility service is disabled. Enable it in Settings to allow UI control.</string>
+    <string name="enable_now">Enable</string>
+
+    <!-- Quick actions -->
+    <string name="quick_actions">Quick Actions</string>
+    <string name="qa_screenshot">Screenshot</string>
+    <string name="qa_record_audio">Record 10s audio</string>
+    <string name="qa_read_screen">Read screen text</string>
+    <string name="qa_open_whatsapp">Open WhatsApp</string>
+    <string name="qa_open_alafekra">Alafekra channel</string>
+    <string name="qa_copy_clipboard">Clipboard → Operator</string>
+    <string name="qa_send_file">Send file to operator</string>
+
+    <!-- Home extras -->
+    <string name="approval_inbox">Approval Inbox</string>
+    <string name="approval_inbox_empty">No pending approval requests.</string>
+    <string name="recent_notifications">Recent Notifications</string>
+    <string name="notifications_empty">No recent notifications captured yet.</string>
+    <string name="approve">Approve</string>
+    <string name="deny">Deny</string>
+
+    <!-- Chat -->
+    <string name="chat_empty">No messages yet. Send a message or hold the mic to talk to the operator.</string>
+    <string name="chat_hint">Message operator…</string>
+    <string name="send">Send</string>
+    <string name="hold_to_talk">Hold</string>
+    <string name="recording_voice">Recording voice…</string>
+
+    <!-- Macros -->
+    <string name="record_new">Record new</string>
+    <string name="stop_recording">Stop recording</string>
+    <string name="macros_empty">No macros saved yet.</string>
+    <string name="run">Run</string>
+    <string name="rename">Rename</string>
+    <string name="duplicate">Duplicate</string>
+    <string name="delete">Delete</string>
+    <string name="view_json">View JSON</string>
+
+    <!-- Log -->
+    <string name="filter_all">All</string>
+    <string name="filter_ok">OK</string>
+    <string name="filter_fail">Failed</string>
+    <string name="log_empty">No commands logged yet.</string>
+    <string name="retry">Retry</string>
+
+    <!-- Settings -->
+    <string name="broker_host">Broker host</string>
+    <string name="broker_port">Port</string>
+    <string name="save">Save</string>
+    <string name="device_id">Device ID</string>
+    <string name="shared_secret">Shared Secret</string>
+    <string name="rotate_key">Rotate key</string>
+    <string name="keep_screen_on">Keep screen / relay awake</string>
+    <string name="battery_guard">Battery guard (&lt;15%)</string>
+    <string name="theme_dark">Dark theme</string>
+    <string name="language">Language</string>
+    <string name="check_update">Check for update</string>
+    <string name="alafekra_link">Alafekra channel URL</string>
+
+    <!-- Confirmations -->
+    <string name="confirm">Confirm</string>
+    <string name="cancel">Cancel</string>
+    <string name="confirm_rotate_key">Rotate shared secret? The current operator key will stop working immediately.</string>
+    <string name="confirm_delete_macro">Delete this macro permanently?</string>
+    <string name="confirm_stop_service">Stop the relay service, live listening, streaming, and recording?</string>
 </resources>

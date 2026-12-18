@@ -488,6 +488,66 @@ class InstinctClient:
             timeout=timeout_sec + 45.0,
         )
 
+    # --- v2.2 ops ---
+    def open_url(self, url: str) -> dict:
+        return self._send_command("open_url", {"url": url})
+
+    def is_foreground(self, package: str) -> dict:
+        return self._send_command("is_foreground", {"package": package})
+
+    def back_until(self, text: str, max_backs: int = 5) -> dict:
+        return self._send_command("back_until", {"text": text, "maxBacks": int(max_backs)}, timeout=25.0)
+
+    def dump_clickable(self) -> dict:
+        return self._send_command("dump_clickable")
+
+    def tap_node(self, node_id: str) -> dict:
+        return self._send_command("tap_node", {"id": node_id})
+
+    def set_text_on_node(self, node_id: str, value: str) -> dict:
+        return self._send_command("set_text_on_node", {"id": node_id, "value": value})
+
+    def wait_for_idle(self, quiet_ms: int = 300, max_ms: int = 3000) -> dict:
+        return self._send_command("wait_for_idle", {"quietMs": int(quiet_ms), "maxMs": int(max_ms)}, timeout=20.0)
+
+    def scroll_to_text(self, text: str, max_swipes: int = 8, direction: str = "down", tap: bool = False) -> dict:
+        return self._send_command(
+            "scroll_to_text",
+            {"text": text, "maxSwipes": int(max_swipes), "direction": direction, "tap": bool(tap)},
+            timeout=25.0,
+        )
+
+    def scroll_by(self, direction: str = "down", amount: float = 0.5) -> dict:
+        return self._send_command("scroll_by", {"direction": direction, "amount": float(amount)})
+
+    def long_press(self, x: int, y: int, ms: int = 600) -> dict:
+        return self._send_command("long_press", {"x": int(x), "y": int(y), "ms": int(ms)})
+
+    def long_press_text(self, text: str, ms: int = 600) -> dict:
+        return self._send_command("long_press_text", {"text": text, "ms": int(ms)})
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, ms: int = 500) -> dict:
+        return self._send_command("drag", {"x1": int(x1), "y1": int(y1), "x2": int(x2), "y2": int(y2), "ms": int(ms)})
+
+    def wake_screen(self) -> dict:
+        return self._send_command("wake_screen")
+
+    def keep_screen_on(self, enabled: bool) -> dict:
+        return self._send_command("keep_screen_on", {"enabled": bool(enabled)})
+
+    def start_recording(self, name: str = "recorded_macro") -> dict:
+        return self._send_command("start_recording", {"name": name})
+
+    def stop_recording(self, name: str = "") -> dict:
+        params = {"name": name} if name else {}
+        return self._send_command("stop_recording", params)
+
+    def chat_send(self, text: str) -> dict:
+        return self._send_command("chat_send", {"text": text})
+
+    def chat_history(self, limit: int = 50) -> dict:
+        return self._send_command("chat_history", {"limit": int(limit)})
+
 
 def main():
     parser = argparse.ArgumentParser(description="Instinct Remote Desktop Client")
@@ -593,6 +653,73 @@ def main():
     p_ra.add_argument("action_json", help="JSON object for the action to execute on approval")
     p_ra.add_argument("--timeout-sec", type=int, default=30)
 
+    # v2.2 CLI subcommands
+    p_ou = sub.add_parser("open_url")
+    p_ou.add_argument("url")
+
+    p_fg = sub.add_parser("is_foreground")
+    p_fg.add_argument("package")
+
+    p_bu = sub.add_parser("back_until")
+    p_bu.add_argument("text")
+    p_bu.add_argument("--max-backs", type=int, default=5)
+
+    sub.add_parser("dump_clickable")
+
+    p_tn = sub.add_parser("tap_node")
+    p_tn.add_argument("id")
+
+    p_sn = sub.add_parser("set_text_on_node")
+    p_sn.add_argument("id")
+    p_sn.add_argument("value")
+
+    p_wi = sub.add_parser("wait_for_idle")
+    p_wi.add_argument("--quiet-ms", type=int, default=300)
+    p_wi.add_argument("--max-ms", type=int, default=3000)
+
+    p_st = sub.add_parser("scroll_to_text")
+    p_st.add_argument("text")
+    p_st.add_argument("--max-swipes", type=int, default=8)
+    p_st.add_argument("--direction", default="down")
+    p_st.add_argument("--tap", action="store_true")
+
+    p_sb = sub.add_parser("scroll_by")
+    p_sb.add_argument("--direction", default="down")
+    p_sb.add_argument("--amount", type=float, default=0.5)
+
+    p_lp = sub.add_parser("long_press")
+    p_lp.add_argument("x", type=int)
+    p_lp.add_argument("y", type=int)
+    p_lp.add_argument("--ms", type=int, default=600)
+
+    p_lpt = sub.add_parser("long_press_text")
+    p_lpt.add_argument("text")
+    p_lpt.add_argument("--ms", type=int, default=600)
+
+    p_dr = sub.add_parser("drag")
+    p_dr.add_argument("x1", type=int)
+    p_dr.add_argument("y1", type=int)
+    p_dr.add_argument("x2", type=int)
+    p_dr.add_argument("y2", type=int)
+    p_dr.add_argument("--ms", type=int, default=500)
+
+    sub.add_parser("wake_screen")
+
+    p_ks = sub.add_parser("keep_screen_on")
+    p_ks.add_argument("enabled", choices=["true", "false"])
+
+    p_sr = sub.add_parser("start_recording")
+    p_sr.add_argument("--name", default="recorded_macro")
+
+    p_str = sub.add_parser("stop_recording")
+    p_str.add_argument("--name", default="")
+
+    p_ch = sub.add_parser("chat_send")
+    p_ch.add_argument("text")
+
+    p_chh = sub.add_parser("chat_history")
+    p_chh.add_argument("--limit", type=int, default=50)
+
     args = parser.parse_args()
 
     with InstinctClient(args.device_id, args.secret, broker=args.host, port=args.port) as client:
@@ -671,6 +798,42 @@ def main():
             print(json.dumps(client.tap_ocr_text(args.text), indent=2))
         elif args.command == "request_approval":
             print(json.dumps(client.request_approval(args.summary, json.loads(args.action_json), args.timeout_sec), indent=2))
+        elif args.command == "open_url":
+            print(json.dumps(client.open_url(args.url), indent=2))
+        elif args.command == "is_foreground":
+            print(json.dumps(client.is_foreground(args.package), indent=2))
+        elif args.command == "back_until":
+            print(json.dumps(client.back_until(args.text, args.max_backs), indent=2))
+        elif args.command == "dump_clickable":
+            print(json.dumps(client.dump_clickable(), indent=2))
+        elif args.command == "tap_node":
+            print(json.dumps(client.tap_node(args.id), indent=2))
+        elif args.command == "set_text_on_node":
+            print(json.dumps(client.set_text_on_node(args.id, args.value), indent=2))
+        elif args.command == "wait_for_idle":
+            print(json.dumps(client.wait_for_idle(args.quiet_ms, args.max_ms), indent=2))
+        elif args.command == "scroll_to_text":
+            print(json.dumps(client.scroll_to_text(args.text, args.max_swipes, args.direction, args.tap), indent=2))
+        elif args.command == "scroll_by":
+            print(json.dumps(client.scroll_by(args.direction, args.amount), indent=2))
+        elif args.command == "long_press":
+            print(json.dumps(client.long_press(args.x, args.y, args.ms), indent=2))
+        elif args.command == "long_press_text":
+            print(json.dumps(client.long_press_text(args.text, args.ms), indent=2))
+        elif args.command == "drag":
+            print(json.dumps(client.drag(args.x1, args.y1, args.x2, args.y2, args.ms), indent=2))
+        elif args.command == "wake_screen":
+            print(json.dumps(client.wake_screen(), indent=2))
+        elif args.command == "keep_screen_on":
+            print(json.dumps(client.keep_screen_on(args.enabled == "true"), indent=2))
+        elif args.command == "start_recording":
+            print(json.dumps(client.start_recording(args.name), indent=2))
+        elif args.command == "stop_recording":
+            print(json.dumps(client.stop_recording(args.name), indent=2))
+        elif args.command == "chat_send":
+            print(json.dumps(client.chat_send(args.text), indent=2))
+        elif args.command == "chat_history":
+            print(json.dumps(client.chat_history(args.limit), indent=2))
 
 
 if __name__ == "__main__":

@@ -14,8 +14,10 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,13 +40,10 @@ import javax.net.ssl.SSLSocketFactory
 import kotlin.math.min
 
 /**
- * Foreground service owning:
- *  - MQTT 3.1.1 TLS connection and encrypted event publishing
- *  - ScreenCaptureService (screenshots, streaming, recording)
- *  - AudioManagerHelper (audio_record, audio_play, 2s live listening)
- *  - FloatingBubbleManager (draggable overlay)
- *  - Watchdog timer (auto-stops live/streaming/recording and releases mic/projection on inactivity)
- *  - Persistent notification with Mute (when live/streaming) and STOP actions
+ * Foreground service owning MQTT TLS, keep-screen-on WakeLock/WifiLock,
+ * ScreenCaptureService, AudioManagerHelper, FloatingBubbleManager, MacroManager,
+ * Watchdog, and live event publishing (voice_chunk, voice_end, frame, notification,
+ * chat_message, chat_voice, clipboard, file_shared).
  */
 class RemoteService : Service() {
 
@@ -54,12 +53,17 @@ class RemoteService : Service() {
     private lateinit var deviceId: String
     @Volatile
     private lateinit var crypto: CryptoManager
-    private lateinit var screenCapture: ScreenCaptureService
-    private lateinit var audioHelper: AudioManagerHelper
-    private lateinit var macroManager: MacroManager
-    private lateinit var ocrManager: OcrManager
+    lateinit var screenCapture: ScreenCaptureService
+        private set
+    lateinit var audioHelper: AudioManagerHelper
+        private set
+    lateinit var macroManager: MacroManager
+        private set
+    lateinit var ocrManager: OcrManager
+        private set
     private lateinit var bubbleManager: FloatingBubbleManager
-    private lateinit var dispatcher: CommandDispatcher
+    lateinit var dispatcher: CommandDispatcher
+        private set
 
     private var mqttJob: Job? = null
     private var watchdogJob: Job? = null
@@ -70,8 +74,14 @@ class RemoteService : Service() {
     @Volatile
     private var hasProjectionPermission = false
 
+    // Keep-screen-on locks (held only while keep_screen_on is enabled AND connected)
+    private var keepAwakeWakeLock: PowerManager.WakeLock? = null
+    private var keepAwakeWifiLock: WifiManager.WifiLock? = null
+
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
+        ChatStore.init(this)
         val (id, secret) = AppState.getOrCreateCredentials(this)
         deviceId = id
         crypto = CryptoManager(secret)
@@ -85,7 +95,7 @@ class RemoteService : Service() {
             onTapToggleLive = {
                 if (AppState.liveState.value == LiveState.IDLE) {
                     try {
-                        startLiveListening()
+                        startLiveListening(eventName = "voice_chunk")
                     } catch (t: Throwable) {
                         AppState.logCommand("Live start failed: ${t.message}")
                     }
@@ -109,7 +119,7 @@ class RemoteService : Service() {
             audioHelper = audioHelper,
             macroManager = macroManager,
             ocrManager = ocrManager,
-            onStartLive = { startLiveListening() },
+            onStartLive = { startLiveListening(eventName = "voice_chunk") },
             onStopLive = { reason -> stopLiveListening(reason) },
             onSetLiveMuted = { muted ->
                 audioHelper.setLiveMuted(muted) { refreshNotificationAndBubble() }
@@ -117,7 +127,10 @@ class RemoteService : Service() {
             onStartStream = { fps, maxWidth, quality ->
                 startScreenStreaming(fps, maxWidth, quality)
             },
-            onStopStream = { stopScreenStreaming() }
+            onStopStream = { stopScreenStreaming() },
+            onKeepScreenOnChanged = { enabled ->
+                updateKeepAwakeLocks(enabled && mqttClient?.isConnected == true)
+            }
         )
 
         createNotificationChannel()
@@ -196,6 +209,60 @@ class RemoteService : Service() {
         return START_NOT_STICKY
     }
 
+    // -------------------------------------------------------------------------
+    // Public helpers for MainActivity (Chat, Hold-to-Talk, Quick Actions, Retry)
+    // -------------------------------------------------------------------------
+
+    fun sendUserChatMessage(text: String) {
+        val msg = ChatStore.append(this, "me", text)
+        serviceScope.launch {
+            publishEncryptedEvent(JSONObject().apply {
+                put("event", "chat_message")
+                put("text", msg.text)
+                put("ts", msg.ts)
+            })
+        }
+    }
+
+    fun startChatVoiceHold() {
+        startLiveListening(eventName = "chat_voice")
+    }
+
+    fun stopChatVoiceHold() {
+        stopLiveListening("chat voice released")
+    }
+
+    fun publishCustomEvent(eventObj: JSONObject) {
+        serviceScope.launch {
+            publishEncryptedEvent(eventObj)
+        }
+    }
+
+    fun retryLocalCommand(requestJson: String) {
+        serviceScope.launch {
+            val responseJson = dispatcher.dispatch(requestJson)
+            val client = mqttClient
+            if (client != null && client.isConnected) {
+                try {
+                    val encrypted = crypto.encrypt(responseJson.toByteArray(Charsets.UTF_8))
+                    client.publish("instinct/$deviceId/res", MqttMessage(encrypted.toByteArray(Charsets.UTF_8)).apply {
+                        qos = 1
+                        isRetained = false
+                    })
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    fun updateKeepAwakeFromSettings(enabled: Boolean) {
+        updateKeepAwakeLocks(enabled && mqttClient?.isConnected == true)
+    }
+
+    // -------------------------------------------------------------------------
+    // Live Listening, Streaming, Notifications, Watchdog
+    // -------------------------------------------------------------------------
+
     private fun promoteForeground(includeProjection: Boolean, includeMicrophone: Boolean) {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -209,7 +276,6 @@ class RemoteService : Service() {
             try {
                 startForeground(NOTIFICATION_ID, notification, fgsType)
             } catch (_: SecurityException) {
-                // Fallback if microphone/projection FGS eligibility is restricted by OS state
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             }
         } else {
@@ -217,7 +283,7 @@ class RemoteService : Service() {
         }
     }
 
-    private fun startLiveListening() {
+    private fun startLiveListening(eventName: String) {
         if (!audioHelper.hasRecordPermission()) {
             throw SecurityException("RECORD_AUDIO permission not granted")
         }
@@ -225,7 +291,7 @@ class RemoteService : Service() {
         audioHelper.startLive(
             onChunk = { seq, b64, sec, bytes ->
                 val evt = JSONObject().apply {
-                    put("event", "voice_chunk")
+                    put("event", eventName)
                     put("seq", seq)
                     put("audio", b64)
                     put("format", "wav")
@@ -323,6 +389,42 @@ class RemoteService : Service() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun updateKeepAwakeLocks(hold: Boolean) {
+        if (hold) {
+            if (keepAwakeWakeLock?.isHeld != true) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                keepAwakeWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "InstinctRemote:KeepAwake").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+            if (keepAwakeWifiLock?.isHeld != true) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                keepAwakeWifiLock = wm.createWifiLock(mode, "InstinctRemote:WifiLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } else {
+            try {
+                if (keepAwakeWakeLock?.isHeld == true) keepAwakeWakeLock?.release()
+            } catch (_: Throwable) {
+            }
+            keepAwakeWakeLock = null
+            try {
+                if (keepAwakeWifiLock?.isHeld == true) keepAwakeWifiLock?.release()
+            } catch (_: Throwable) {
+            }
+            keepAwakeWifiLock = null
+        }
+    }
+
     private fun reloadConfigAndReconnect() {
         if (!AppState.serviceRunning.value || stopping.get()) return
         val (id, secret) = AppState.getOrCreateCredentials(this)
@@ -346,6 +448,7 @@ class RemoteService : Service() {
         if (mqttJob?.isActive == true) return
         mqttJob = serviceScope.launch {
             var backoffMs = 1_000L
+            var hasConnectedOnce = false
             val cmdTopic = "instinct/$deviceId/cmd"
             val resTopic = "instinct/$deviceId/res"
 
@@ -353,7 +456,7 @@ class RemoteService : Service() {
                 val (host, port) = AppState.getBrokerConfig(this@RemoteService)
                 val brokerUri = "ssl://$host:$port"
                 try {
-                    AppState.setConnectionStatus("connecting ($host:$port)")
+                    AppState.setConnectionStatus("connecting")
                     val clientId = "ir-${UUID.randomUUID().toString().replace("-", "").take(12)}"
                     val client = MqttClient(brokerUri, clientId, MemoryPersistence())
                     mqttClient = client
@@ -371,7 +474,9 @@ class RemoteService : Service() {
                     client.setCallback(object : MqttCallback {
                         override fun connectionLost(cause: Throwable?) {
                             AppState.setConnectionStatus("disconnected")
+                            updateKeepAwakeLocks(false)
                             disconnectedFlag.set(true)
+                            AppState.logCommand("MQTT connection lost: ${cause?.message ?: "network"}")
                         }
 
                         override fun messageArrived(topic: String?, message: MqttMessage?) {
@@ -385,10 +490,20 @@ class RemoteService : Service() {
                         override fun deliveryComplete(token: IMqttDeliveryToken?) {}
                     })
 
+                    val t0 = System.currentTimeMillis()
                     client.connect(opts)
                     client.subscribe(cmdTopic, 1)
-                    AppState.setConnectionStatus("connected ($host:$port)")
-                    AppState.logCommand("MQTT connected to $host:$port ($cmdTopic)")
+                    val latency = System.currentTimeMillis() - t0
+                    AppState.setBrokerLatencyMs(latency)
+                    AppState.setConnectionStatus("connected")
+                    if (hasConnectedOnce) {
+                        AppState.incrementReconnectCount()
+                        AppState.logCommand("MQTT reconnected (#${AppState.reconnectCount.value}) to $host:$port (${latency}ms)")
+                    } else {
+                        hasConnectedOnce = true
+                        AppState.logCommand("MQTT connected to $host:$port (${latency}ms)")
+                    }
+                    updateKeepAwakeLocks(AppState.isKeepScreenOn(this@RemoteService))
                     backoffMs = 1_000L
 
                     while (isActive && !stopping.get() && !disconnectedFlag.get() && client.isConnected) {
@@ -396,6 +511,7 @@ class RemoteService : Service() {
                     }
                 } catch (t: Throwable) {
                     AppState.setConnectionStatus("disconnected")
+                    updateKeepAwakeLocks(false)
                     AppState.logCommand("MQTT error ($host:$port): ${t.message ?: t.javaClass.simpleName}")
                 } finally {
                     closeMqttClientQuietly()
@@ -494,6 +610,7 @@ class RemoteService : Service() {
 
         RemoteNotificationListener.liveCallback = null
         unregisterNetworkWatcher()
+        updateKeepAwakeLocks(false)
         audioHelper.stopLive("STOP requested") {}
         screenCapture.stop()
         bubbleManager.hide()
@@ -521,6 +638,9 @@ class RemoteService : Service() {
 
     override fun onDestroy() {
         shutdownNow()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         super.onDestroy()
     }
 
@@ -604,6 +724,10 @@ class RemoteService : Service() {
     }
 
     companion object {
+        @Volatile
+        var activeInstance: RemoteService? = null
+            private set
+
         const val ACTION_START = "com.instinct.remote.ACTION_START"
         const val ACTION_STOP = "com.instinct.remote.ACTION_STOP"
         const val ACTION_RELOAD_CONFIG = "com.instinct.remote.ACTION_RELOAD_CONFIG"

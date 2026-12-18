@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.PowerManager
 import android.util.Base64
@@ -18,7 +19,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Dispatches decrypted JSON commands and builds JSON responses.
- * Enforces ApprovalGate for always-approve operations and per-op timeouts.
+ * Enforces ApprovalGate, Battery Guard, macro recording, structured command logging, and per-op timeouts.
  */
 class CommandDispatcher(
     private val context: Context,
@@ -30,10 +31,12 @@ class CommandDispatcher(
     private val onStopLive: (reason: String) -> Unit,
     private val onSetLiveMuted: (muted: Boolean) -> Unit,
     private val onStartStream: (fps: Double, maxWidth: Int, quality: Int) -> Unit,
-    private val onStopStream: () -> Unit
+    private val onStopStream: () -> Unit,
+    private val onKeepScreenOnChanged: (enabled: Boolean) -> Unit
 ) {
 
     suspend fun dispatch(requestJson: String): String {
+        val startMs = System.currentTimeMillis()
         var reqId = ""
         var op = "unknown"
         return try {
@@ -42,34 +45,49 @@ class CommandDispatcher(
             reqId = req.optString("id", "")
             op = req.optString("op", "")
             if (reqId.isBlank() || op.isBlank()) {
-                return errorResponse(reqId, "Missing required 'id' or 'op' field")
+                val errResp = errorResponse(reqId, "Missing required 'id' or 'op' field")
+                AppState.logStructuredCommand(reqId, op, false, System.currentTimeMillis() - startMs, requestJson, errResp, "Missing id/op")
+                return errResp
             }
 
             // Enforce always-approve policy for direct calls.
             if (op != "request_approval" && requiresHumanApproval(op, req)) {
                 val msg = "Operation '$op' requires on-device human approval. Use 'request_approval' with summary and action."
-                AppState.logCommand("BLOCKED (approval required) op=$op id=$reqId")
-                return errorResponse(reqId, msg)
+                val errResp = errorResponse(reqId, msg)
+                AppState.logStructuredCommand(reqId, op, false, System.currentTimeMillis() - startMs, requestJson, errResp, "Approval required")
+                return errResp
             }
 
             val timeoutMs = timeoutForOp(op, req)
             val data = withTimeout(timeoutMs) {
                 executeOp(op, req, approvedByHuman = false)
             }
-            AppState.logCommand("OK op=$op id=$reqId")
-            JSONObject().apply {
+
+            // Append to active macro recording if record mode is on.
+            if (macroManager.isRecording()) {
+                macroManager.recordCommandStep(req)
+            }
+
+            val respJson = JSONObject().apply {
                 put("id", reqId)
                 put("ok", true)
                 put("error", "")
                 put("data", data)
             }.toString()
+            val dur = System.currentTimeMillis() - startMs
+            AppState.logStructuredCommand(reqId, op, true, dur, requestJson, respJson, "OK")
+            respJson
         } catch (_: TimeoutCancellationException) {
-            AppState.logCommand("TIMEOUT op=$op id=$reqId")
-            errorResponse(reqId, "Command '$op' timed out")
+            val dur = System.currentTimeMillis() - startMs
+            val errResp = errorResponse(reqId, "Command '$op' timed out")
+            AppState.logStructuredCommand(reqId, op, false, dur, requestJson, errResp, "Timeout")
+            errResp
         } catch (t: Throwable) {
+            val dur = System.currentTimeMillis() - startMs
             val msg = t.message ?: t.javaClass.simpleName
-            AppState.logCommand("ERR op=$op id=$reqId: $msg")
-            errorResponse(reqId, msg)
+            val errResp = errorResponse(reqId, msg)
+            AppState.logStructuredCommand(reqId, op, false, dur, requestJson, errResp, msg)
+            errResp
         }
     }
 
@@ -92,8 +110,21 @@ class CommandDispatcher(
             "audio_play" -> 65_000L
             "macro_run" -> 120_000L
             "request_approval" -> (req.optInt("timeoutSec", 30).coerceIn(5, 300) * 1000L) + 40_000L
-            "ocr", "tap_ocr_text" -> 15_000L
+            "ocr", "tap_ocr_text", "scroll_to_text", "back_until", "wait_for_idle" -> 20_000L
             else -> DEFAULT_TIMEOUT_MS
+        }
+    }
+
+    private fun getBatteryLevel(): Int {
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        return bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+    }
+
+    private fun checkBatteryGuard(opName: String) {
+        if (!AppState.isBatteryGuardEnabled(context)) return
+        val level = getBatteryLevel()
+        if (level in 0..14) {
+            throw IllegalStateException("Battery guard active: battery is $level% (<15%), refusing $opName")
         }
     }
 
@@ -111,16 +142,54 @@ class CommandDispatcher(
             "file_push" -> withContext(Dispatchers.IO) { handleFilePush(req) }
             "shell" -> withContext(Dispatchers.IO) { handleShell(req) }
 
-            // 1. UI Tree
-            "dump_ui" -> handleDumpUi()
-            "tap_text" -> handleTapText(req)
-            "set_text_by_label" -> handleSetTextByLabel(req)
+            // Part 1: Control ops (v2.2)
+            "open_url" -> handleOpenUrl(req)
+            "is_foreground" -> handleIsForeground(req)
+            "back_until" -> requireAccessibility().backUntil(req.getString("text"), req.optInt("maxBacks", 5))
+            "dump_ui" -> requireAccessibility().dumpUiTree()
+            "dump_clickable" -> requireAccessibility().dumpClickable()
+            "tap_node" -> requireAccessibility().tapNode(req.getString("id")).getOrThrow()
+            "set_text_on_node" -> requireAccessibility().setTextOnNode(req.getString("id"), req.getString("value")).getOrThrow()
+            "wait_for_idle" -> requireAccessibility().waitForIdle(req.optLong("quietMs", 300L), req.optLong("maxMs", 3000L))
+            "tap_text" -> requireAccessibility().tapText(req.getString("text")).getOrThrow()
+            "set_text_by_label" -> {
+                requireAccessibility().setTextByLabel(req.getString("label"), req.getString("value")).getOrThrow()
+                JSONObject().apply { put("set", true) }
+            }
+            "scroll_to_text" -> requireAccessibility().scrollToText(
+                req.getString("text"),
+                req.optInt("maxSwipes", 8),
+                req.optString("direction", "down"),
+                req.optBoolean("tap", false)
+            )
+            "scroll_by" -> requireAccessibility().scrollBy(
+                req.optString("direction", "down"),
+                req.optDouble("amount", 0.5)
+            ).getOrThrow()
+            "long_press" -> {
+                requireAccessibility().performLongPress(req.getInt("x"), req.getInt("y"), req.optInt("ms", 600)).getOrThrow()
+                JSONObject()
+            }
+            "long_press_text" -> requireAccessibility().longPressText(req.getString("text"), req.optInt("ms", 600)).getOrThrow()
+            "drag" -> {
+                requireAccessibility().performDrag(
+                    req.getInt("x1"), req.getInt("y1"),
+                    req.getInt("x2"), req.getInt("y2"),
+                    req.optInt("ms", 500)
+                ).getOrThrow()
+                JSONObject()
+            }
+            "wake_screen" -> handleWakeScreen()
+            "keep_screen_on" -> {
+                val enabled = req.getBoolean("enabled")
+                AppState.setKeepScreenOn(context, enabled)
+                onKeepScreenOnChanged(enabled)
+                JSONObject().apply { put("enabled", enabled) }
+            }
 
-            // 2. Audio
+            // Audio & Live
             "audio_record" -> withContext(Dispatchers.IO) { handleAudioRecord(req) }
             "audio_play" -> withContext(Dispatchers.IO) { handleAudioPlay(req) }
-
-            // 3. Live Listening
             "live_start" -> {
                 onStartLive()
                 JSONObject().apply { put("state", AppState.liveState.value.name.lowercase()) }
@@ -135,21 +204,37 @@ class CommandDispatcher(
                 JSONObject().apply { put("state", AppState.liveState.value.name.lowercase()) }
             }
 
-            // 5. Macros
+            // Part 2: Macros + Record Mode
             "macro_list" -> withContext(Dispatchers.IO) { macroManager.listMacros() }
             "macro_save" -> withContext(Dispatchers.IO) {
                 val macroObj = req.optJSONObject("macro") ?: req
                 macroManager.saveMacro(macroObj)
             }
             "macro_delete" -> withContext(Dispatchers.IO) { macroManager.deleteMacro(req.getString("name")) }
-            "macro_run" -> {
-                val name = req.getString("name")
-                val params = req.optJSONObject("params")
-                macroManager.runMacro(name, params)
+            "macro_run" -> macroManager.runMacro(req.getString("name"), req.optJSONObject("params"))
+            "start_recording" -> macroManager.startRecording(req.optString("name", "recorded_macro"))
+            "stop_recording" -> withContext(Dispatchers.IO) {
+                macroManager.stopRecording(req.optString("name", "").takeIf { it.isNotBlank() })
             }
 
-            // 6. Screen Streaming
+            // Part 3: Chat
+            "chat_send" -> {
+                val msg = ChatStore.append(context, "operator", req.getString("text"))
+                JSONObject().apply {
+                    put("delivered", true)
+                    put("ts", msg.ts)
+                }
+            }
+            "chat_history" -> {
+                val limit = req.optInt("limit", 50)
+                JSONObject().apply {
+                    put("messages", ChatStore.getHistory(context, limit))
+                }
+            }
+
+            // Screen Streaming (with Battery Guard)
             "stream_start" -> {
+                checkBatteryGuard("stream_start")
                 val fps = req.optDouble("fps", 2.0)
                 val maxWidth = req.optInt("maxWidth", 720)
                 val quality = req.optInt("quality", 60)
@@ -166,7 +251,7 @@ class CommandDispatcher(
                 JSONObject().apply { put("streaming", false) }
             }
 
-            // 7. Notifications
+            // Notifications
             "notifications_since" -> {
                 val ts = req.optLong("ts", 0L)
                 JSONObject().apply {
@@ -175,12 +260,13 @@ class CommandDispatcher(
                 }
             }
 
-            // 8. Clipboard
+            // Clipboard
             "clipboard_get" -> handleClipboardGet()
             "clipboard_set" -> handleClipboardSet(req)
 
-            // 9. Screen Recording
+            // Screen Recording (with Battery Guard)
             "screen_record_start" -> withContext(Dispatchers.IO) {
+                checkBatteryGuard("screen_record_start")
                 val path = screenCaptureService.startRecording()
                 JSONObject().apply {
                     put("recording", true)
@@ -196,7 +282,7 @@ class CommandDispatcher(
                 }
             }
 
-            // 10. Watchdog
+            // Watchdog
             "watchdog_get" -> JSONObject().apply {
                 put("timeoutSec", AppState.getWatchdogTimeoutSec(context))
             }
@@ -208,17 +294,13 @@ class CommandDispatcher(
                 }
             }
 
-            // 11. On-Device OCR
-            "ocr" -> withContext(Dispatchers.IO) {
-                val maxWidth = req.optInt("maxWidth", 1080)
-                ocrManager.runOcr(maxWidth)
-            }
+            // OCR
+            "ocr" -> withContext(Dispatchers.IO) { ocrManager.runOcr(req.optInt("maxWidth", 1080)) }
             "tap_ocr_text" -> withContext(Dispatchers.IO) {
-                val svc = requireAccessibility()
-                ocrManager.tapOcrText(req.getString("text"), svc)
+                ocrManager.tapOcrText(req.getString("text"), requireAccessibility())
             }
 
-            // 12. Approval Gate
+            // Approval Gate
             "request_approval" -> {
                 if (approvedByHuman) {
                     throw IllegalArgumentException("Nested request_approval is not allowed")
@@ -228,6 +310,42 @@ class CommandDispatcher(
 
             else -> throw IllegalArgumentException("Unknown operation: $op")
         }
+    }
+
+    private fun handleOpenUrl(req: JSONObject): JSONObject {
+        val url = req.getString("url").trim()
+        if (!url.startsWith("http://", ignoreCase = true) &&
+            !url.startsWith("https://", ignoreCase = true)
+        ) {
+            throw IllegalArgumentException("Only http(s) URLs are allowed")
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        return JSONObject().apply { put("opened", true) }
+    }
+
+    private fun handleIsForeground(req: JSONObject): JSONObject {
+        val pkg = req.getString("package").trim()
+        val fg = InputAccessibilityService.instance?.getForegroundPackage()
+            ?: InputAccessibilityService.currentForegroundPackage
+        return JSONObject().apply {
+            put("isForeground", fg == pkg)
+            put("foregroundApp", fg)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleWakeScreen(): JSONObject {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val wl = pm.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+            "InstinctRemote:WakeScreen"
+        )
+        wl.setReferenceCounted(false)
+        wl.acquire(5_000L)
+        return JSONObject().apply { put("woke", true) }
     }
 
     private suspend fun handleRequestApproval(req: JSONObject): JSONObject {
@@ -263,11 +381,11 @@ class CommandDispatcher(
     }
 
     private fun handlePing(): JSONObject {
-        val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-        val battery = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val battery = getBatteryLevel()
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val screenOn = pm.isInteractive
-        val foregroundApp = InputAccessibilityService.currentForegroundPackage
+        val foregroundApp = InputAccessibilityService.instance?.getForegroundPackage()
+            ?: InputAccessibilityService.currentForegroundPackage
 
         return JSONObject().apply {
             put("pong", true)
@@ -297,19 +415,6 @@ class CommandDispatcher(
             ?: throw IllegalStateException(
                 "InputAccessibilityService is not enabled. Enable 'Instinct Remote Input' in Android Accessibility settings."
             )
-    }
-
-    private fun handleDumpUi(): JSONObject {
-        return requireAccessibility().dumpUiTree()
-    }
-
-    private suspend fun handleTapText(req: JSONObject): JSONObject {
-        return requireAccessibility().tapText(req.getString("text")).getOrThrow()
-    }
-
-    private fun handleSetTextByLabel(req: JSONObject): JSONObject {
-        requireAccessibility().setTextByLabel(req.getString("label"), req.getString("value")).getOrThrow()
-        return JSONObject()
     }
 
     private fun handleAudioRecord(req: JSONObject): JSONObject {
@@ -342,22 +447,21 @@ class CommandDispatcher(
         val text = req.getString("text")
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("InstinctRemote", text))
-        JSONObject().apply { put("length", text.length) }
+        JSONObject().apply {
+            put("set", true)
+            put("length", text.length)
+        }
     }
 
     private suspend fun handleTap(req: JSONObject): JSONObject {
-        val svc = requireAccessibility()
-        svc.performTap(req.getInt("x"), req.getInt("y")).getOrThrow()
+        requireAccessibility().performTap(req.getInt("x"), req.getInt("y")).getOrThrow()
         return JSONObject()
     }
 
     private suspend fun handleSwipe(req: JSONObject): JSONObject {
-        val svc = requireAccessibility()
-        svc.performSwipe(
-            req.getInt("x1"),
-            req.getInt("y1"),
-            req.getInt("x2"),
-            req.getInt("y2"),
+        requireAccessibility().performSwipe(
+            req.getInt("x1"), req.getInt("y1"),
+            req.getInt("x2"), req.getInt("y2"),
             req.optInt("ms", 300)
         ).getOrThrow()
         return JSONObject()

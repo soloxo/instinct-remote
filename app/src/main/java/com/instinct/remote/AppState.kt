@@ -16,9 +16,21 @@ enum class LiveState {
     MUTED
 }
 
+data class CommandLogEntry(
+    val id: String,
+    val timestampMs: Long,
+    val timeStr: String,
+    val op: String,
+    val ok: Boolean,
+    val durationMs: Long,
+    val requestJson: String,
+    val responseJson: String,
+    val summary: String
+)
+
 /**
- * Shared in-memory state for connection status, credential/broker/watchdog persistence,
- * live/streaming/recording flags, and a 200-entry ring buffer of timestamped command logs.
+ * Shared in-memory state for connection status, telemetry, persisted settings,
+ * and a structured 200-entry ring buffer of command logs.
  */
 object AppState {
     private const val PREFS_NAME = "instinct_remote_prefs"
@@ -30,18 +42,25 @@ object AppState {
     private const val KEY_WAS_LIVE_BEFORE_REBOOT = "was_live_before_reboot"
     private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
     private const val KEY_ALWAYS_APPROVE_OPS = "always_approve_ops"
+    private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
+    private const val KEY_BATTERY_GUARD = "battery_guard"
+    private const val KEY_THEME_DARK = "theme_dark"
+    private const val KEY_LANGUAGE = "language"
+    private const val KEY_ALAFEKRA_URL = "alafekra_url"
 
     private const val MAX_LOG_ENTRIES = 200
     private const val SECRET_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
     const val DEFAULT_BROKER_HOST = "broker.hivemq.com"
     const val DEFAULT_BROKER_PORT = 8883
-    const val DEFAULT_WATCHDOG_SEC = 600 // 10 minutes
+    const val DEFAULT_WATCHDOG_SEC = 600
+    const val DEFAULT_ALAFEKRA_URL = "https://whatsapp.com/channel/0029VaAlafekra"
     val DEFAULT_ALWAYS_APPROVE_OPS = setOf("shell", "file_push", "screen_record_start")
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<String>(MAX_LOG_ENTRIES)
-    private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+    private val structuredLogBuffer = ArrayDeque<CommandLogEntry>(MAX_LOG_ENTRIES)
+    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private val _connectionStatus = MutableStateFlow("disconnected")
     val connectionStatus: StateFlow<String> = _connectionStatus.asStateFlow()
@@ -61,8 +80,20 @@ object AppState {
     private val _recordingActive = MutableStateFlow(false)
     val recordingActive: StateFlow<Boolean> = _recordingActive.asStateFlow()
 
+    private val _reconnectCount = MutableStateFlow(0)
+    val reconnectCount: StateFlow<Int> = _reconnectCount.asStateFlow()
+
+    private val _brokerLatencyMs = MutableStateFlow(-1L)
+    val brokerLatencyMs: StateFlow<Long> = _brokerLatencyMs.asStateFlow()
+
+    private val _macroRecordingActive = MutableStateFlow(false)
+    val macroRecordingActive: StateFlow<Boolean> = _macroRecordingActive.asStateFlow()
+
     private val _commandLogs = MutableStateFlow<List<String>>(emptyList())
     val commandLogs: StateFlow<List<String>> = _commandLogs.asStateFlow()
+
+    private val _structuredLogs = MutableStateFlow<List<CommandLogEntry>>(emptyList())
+    val structuredLogs: StateFlow<List<CommandLogEntry>> = _structuredLogs.asStateFlow()
 
     val lastActivityMs = AtomicLong(System.currentTimeMillis())
 
@@ -91,8 +122,21 @@ object AppState {
         _recordingActive.value = active
     }
 
+    fun incrementReconnectCount() {
+        _reconnectCount.value = _reconnectCount.value + 1
+    }
+
+    fun setBrokerLatencyMs(ms: Long) {
+        _brokerLatencyMs.value = ms
+    }
+
+    fun setMacroRecordingActive(active: Boolean) {
+        _macroRecordingActive.value = active
+    }
+
     fun logCommand(entry: String) {
-        val ts = synchronized(timeFormat) { timeFormat.format(Date()) }
+        val now = System.currentTimeMillis()
+        val ts = synchronized(timeFormat) { timeFormat.format(Date(now)) }
         val line = "$ts | $entry"
         synchronized(logLock) {
             if (logBuffer.size >= MAX_LOG_ENTRIES) {
@@ -100,6 +144,63 @@ object AppState {
             }
             logBuffer.addLast(line)
             _commandLogs.value = logBuffer.toList()
+
+            if (structuredLogBuffer.size >= MAX_LOG_ENTRIES) {
+                structuredLogBuffer.removeFirst()
+            }
+            structuredLogBuffer.addLast(
+                CommandLogEntry(
+                    id = "",
+                    timestampMs = now,
+                    timeStr = ts,
+                    op = "system",
+                    ok = !entry.startsWith("ERR") && !entry.startsWith("REJECTED") && !entry.startsWith("BLOCKED"),
+                    durationMs = 0L,
+                    requestJson = "",
+                    responseJson = entry,
+                    summary = entry
+                )
+            )
+            _structuredLogs.value = structuredLogBuffer.toList()
+        }
+    }
+
+    fun logStructuredCommand(
+        id: String,
+        op: String,
+        ok: Boolean,
+        durationMs: Long,
+        requestJson: String,
+        responseJson: String,
+        summary: String
+    ) {
+        val now = System.currentTimeMillis()
+        val ts = synchronized(timeFormat) { timeFormat.format(Date(now)) }
+        val line = "$ts | ${if (ok) "OK" else "ERR"} op=$op (${durationMs}ms) $summary"
+        synchronized(logLock) {
+            if (logBuffer.size >= MAX_LOG_ENTRIES) {
+                logBuffer.removeFirst()
+            }
+            logBuffer.addLast(line)
+            _commandLogs.value = logBuffer.toList()
+
+            if (structuredLogBuffer.size >= MAX_LOG_ENTRIES) {
+                structuredLogBuffer.removeFirst()
+            }
+            structuredLogBuffer.addLast(
+                CommandLogEntry(
+                    id = id,
+                    timestampMs = now,
+                    timeStr = ts,
+                    op = op,
+                    ok = ok,
+                    durationMs = durationMs,
+                    requestJson = requestJson,
+                    responseJson = responseJson,
+                    summary = summary
+                )
+            )
+            _structuredLogs.value = structuredLogBuffer.toList()
         }
     }
 
@@ -198,8 +299,56 @@ object AppState {
             ?: DEFAULT_ALWAYS_APPROVE_OPS
     }
 
-    fun setAlwaysApproveOps(context: Context, ops: Set<String>) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putStringSet(KEY_ALWAYS_APPROVE_OPS, ops).apply()
+    fun isKeepScreenOn(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_KEEP_SCREEN_ON, false)
+    }
+
+    fun setKeepScreenOn(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_KEEP_SCREEN_ON, enabled).apply()
+    }
+
+    fun isBatteryGuardEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_BATTERY_GUARD, true)
+    }
+
+    fun setBatteryGuardEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_BATTERY_GUARD, enabled).apply()
+    }
+
+    fun isDarkTheme(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_THEME_DARK, true)
+    }
+
+    fun setDarkTheme(context: Context, dark: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_THEME_DARK, dark).apply()
+    }
+
+    fun getLanguage(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LANGUAGE, "en") ?: "en"
+    }
+
+    fun setLanguage(context: Context, lang: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_LANGUAGE, lang).apply()
+    }
+
+    fun getAlafekraUrl(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ALAFEKRA_URL, DEFAULT_ALAFEKRA_URL)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_ALAFEKRA_URL
+    }
+
+    fun setAlafekraUrl(context: Context, url: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_ALAFEKRA_URL, url.trim()).apply()
     }
 }

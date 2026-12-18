@@ -122,6 +122,19 @@ class FloatingBubbleManager(
             textSize = 12f
         }
 
+        val openAppBtn = Button(context).apply {
+            text = "Open App"
+            textSize = 11f
+            setBackgroundColor(Color.parseColor("#00C49A"))
+            setTextColor(Color.parseColor("#04201A"))
+            setOnClickListener {
+                val i = android.content.Intent(context, MainActivity::class.java).apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                context.startActivity(i)
+            }
+        }
+
         val muteBtn = Button(context).apply {
             text = "Mute"
             textSize = 11f
@@ -151,6 +164,7 @@ class FloatingBubbleManager(
         }
 
         panel.addView(elapsedTv)
+        panel.addView(openAppBtn)
         panel.addView(muteBtn)
         panel.addView(stopAllBtn)
 

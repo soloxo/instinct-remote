@@ -1,116 +1,126 @@
-# Instinct Remote Wire Protocol (v2.0)
+# Instinct Remote Wire Protocol (v2.2)
 
-This document specifies the exact transport, encryption, JSON command/response envelope, all operations, and live events used between the **Instinct Remote** Android app and any compatible operator client.
+This document specifies the exact transport, AES-256-GCM encryption, JSON envelope, stable UI node ID scheme, every control/macro/chat operation, conditional/retry macro rules, and live events for **Instinct Remote v2.2.0**.
 
 ## 1. Transport
 
 - **Protocol**: MQTT 3.1.1 over TLS
-- **Default Broker**: `broker.hivemq.com` (configurable on the app's main screen and persisted; `--host` in Python client)
-- **Default Port**: `8883` (TLS using the system CA trust store; configurable via the app and `--port`)
+- **Default Broker**: `broker.hivemq.com` (configurable in Settings and persisted; `--host` in Python client)
+- **Default Port**: `8883` (TLS with system CA trust store; `--port` in Python client)
 - **Client ID**: Random string prefixed with `ir-`
-- **Clean Session**: `true`
-- **QoS**: `1` for both subscriptions and publishes
+- **Clean Session**: `true`, **QoS**: `1`
 - **Topics**:
-  - Commands (Operator -> Device): `instinct/<deviceId>/cmd`
-  - Responses & Live Events (Device -> Operator): `instinct/<deviceId>/res`
+  - Commands (Operator → Device): `instinct/<deviceId>/cmd`
+  - Responses & Live Events (Device → Operator): `instinct/<deviceId>/res`
+- **Auto-reconnect**: Exponential backoff (`1s` → `30s`) with immediate wake on `ConnectivityManager` network recovery, automatic re-subscription, reconnect counter, and latency measurement.
 
 ## 2. Encryption
 
-All MQTT message payloads in both directions are encrypted with **AES-256-GCM**. Plaintext payloads are rejected and logged.
-
-1. **Key Derivation**: `key = SHA-256(secret_utf8)` (raw 32 bytes from the 32-character UTF-8 shared secret).
-2. **Cipher**: AES-256-GCM (`NoPadding`), 128-bit (16-byte) tag, no AAD, 12-byte random nonce per message.
-3. **Wire Format**: `Base64(nonce[12] || ciphertext[N] || tag[16])` (UTF-8 string, no line wrapping).
+All payloads in both directions are encrypted with **AES-256-GCM** (no plaintext ever accepted):
+- **Key**: `SHA-256(secret_utf8)` (raw 32 bytes from the 32-character shared secret).
+- **Cipher**: `AES/GCM/NoPadding`, 128-bit (16-byte) tag, no AAD, 12-byte random nonce per message.
+- **Wire Payload**: `Base64(nonce[12] || ciphertext[N] || tag[16])` (UTF-8 string, no wrapping).
 
 ## 3. Envelopes (After Decryption)
 
-### Command Request
-```json
-{"id": "<uuid>", "op": "<operation>", "...": "..."}
+- **Request**: `{"id":"<uuid>","op":"<operation>", ...params}`
+- **Response**: `{"id":"<uuid>","ok":true|false,"error":"<message>","data":{...}}`
+- **Live Event** (published on `instinct/<deviceId>/res`): `{"event":"<name>", ...fields}`
+
+## 4. Stable UI Node ID Scheme
+
+Every node returned by `dump_ui` and `dump_clickable` includes a deterministic `"id"`:
 ```
-
-### Command Response
-```json
-{"id": "<uuid>", "ok": true, "error": "", "data": {}}
+id = hex(SHA-256(viewIdResourceName + "|" + className + "|" + indexPath))[0..11]
 ```
+where `indexPath` is the slash-separated child index path from the active window root (e.g., `"0"`, `"0/1"`, `"0/1/3"`). The same element produces the exact same 12-hex-char `id` across consecutive dumps.
 
-### Unsolicited Live Event (published on `instinct/<deviceId>/res`)
-```json
-{"event": "<event_name>", "...": "..."}
-```
+`tap_text`, `tap_node`, `set_text_by_label`, and `set_text_on_node` internally call `wait_for_idle(200, 1500)` before resolving coordinates.
 
-## 4. Operations
+## 5. Control Operations
 
-### Base Operations
-| `op` | Request JSON | Response `data` JSON | Notes |
+### Base & Navigation
+| `op` | Request Params | Response `data` | Notes |
 |---|---|---|---|
-| `ping` | `{"id":"...","op":"ping"}` | `{"pong":true,"battery":85,"screenOn":true,"foregroundApp":"com.pkg","liveState":"idle","streaming":false,"recording":false}` | Also resets watchdog timer |
-| `screenshot` | `{"id":"...","op":"screenshot"}` | `{"png":"<b64>","width":1080,"height":2340}` or `{"jpeg":"<b64>","width":1080,"height":2340}` | Max width 1080; switches to JPEG q70 under `"jpeg"` if PNG > 900 KB |
-| `tap` | `{"id":"...","op":"tap","x":540,"y":1200}` | `{}` | Requires AccessibilityService |
-| `swipe` | `{"id":"...","op":"swipe","x1":540,"y1":1600,"x2":540,"y2":600,"ms":300}` | `{}` | Requires AccessibilityService |
-| `text` | `{"id":"...","op":"text","s":"hello"}` | `{}` | Sets text on focused editable node |
-| `key` | `{"id":"...","op":"key","name":"back"\|"home"\|"recents"\|"enter"\|"delete"}` | `{}` | Requires AccessibilityService |
-| `launch` | `{"id":"...","op":"launch","package":"com.android.settings"}` | `{}` | Launches app via `CATEGORY_LAUNCHER` |
-| `apps` | `{"id":"...","op":"apps"}` | `{"apps":[{"label":"Settings","package":"com.android.settings"}]}` | Launchable apps only |
-| `file_pull` | `{"id":"...","op":"file_pull","path":"/sdcard/..."}` | `{"name":"file.bin","base64":"<b64>"}` | Hard 8 MB cap; allows `/sdcard` and app external files dir |
-| `file_push` | `{"id":"...","op":"file_push","path":"/sdcard/...","base64":"<b64>"}` | `{"bytes":123,"path":"/sdcard/..."}` | **Always-approve** (must be wrapped in `request_approval`) |
-| `shell` | `{"id":"...","op":"shell","cmd":"uname -a"}` | `{"exitCode":0,"stdout":"...","stderr":""}` | **Always-approve**; 30s timeout; blocklists `rm -rf`, `mkfs`, `dd`, `fastboot`, `su` |
+| `ping` | *(none)* | `{"pong":true,"battery":85,"screenOn":true,"foregroundApp":"...","liveState":"idle","streaming":false,"recording":false}` | Resets watchdog |
+| `screenshot` | *(none)* | `{"png"\|"jpeg":"<b64>","width":1080,"height":2340}` | Max width 1080; JPEG q70 if PNG > 900 KB |
+| `tap` | `{"x":540,"y":1200}` | `{}` | Direct coordinate tap |
+| `swipe` | `{"x1":540,"y1":1600,"x2":540,"y2":600,"ms":300}` | `{}` | Direct swipe |
+| `long_press` | `{"x":540,"y":1200,"ms":600}` | `{}` | Long press at coordinates |
+| `long_press_text` | `{"text":"Item","ms":600}` | `{"id":"...","x":540,"y":1200}` | Waits for idle, resolves text, long presses |
+| `drag` | `{"x1":200,"y1":500,"x2":800,"y2":500,"ms":500}` | `{}` | Drag gesture |
+| `text` | `{"s":"hello"}` | `{}` | Sets text on focused editable node |
+| `key` | `{"name":"back"\|"home"\|"recents"\|"enter"\|"delete"}` | `{}` | Navigation / IME key |
+| `launch` | `{"package":"com.whatsapp"}` | `{}` | Launches app |
+| `apps` | *(none)* | `{"apps":[{"label":"...","package":"..."}]}` | Launchable apps only |
+| `open_url` | `{"url":"https://..."}` | `{"opened":true}` | `http(s)` only, `ACTION_VIEW` + `FLAG_ACTIVITY_NEW_TASK` |
+| `is_foreground` | `{"package":"com.whatsapp"}` | `{"isForeground":true,"foregroundApp":"com.whatsapp"}` | From AccessibilityService |
+| `back_until` | `{"text":"Chats","maxBacks":5}` | `{"found":true,"backs":2}` | Presses back until text appears |
 
-### UI Tree
-| `op` | Request JSON | Response `data` JSON | Notes |
+### UI Tree & Scrolling
+| `op` | Request Params | Response `data` | Notes |
 |---|---|---|---|
-| `dump_ui` | `{"id":"...","op":"dump_ui"}` | `{"nodeCount":42,"truncated":false,"tree":{"text":"...","contentDescription":"...","className":"...","viewIdResourceName":"...","bounds":{"l":0,"t":0,"r":1080,"b":2340},"clickable":false,"editable":false,"enabled":true,"focused":false,"children":[...]}}` | Cap: 400 nodes / 200 KB |
-| `tap_text` | `{"id":"...","op":"tap_text","text":"Send"}` | `{"matchedText":"Send","matchedDescription":"","x":950,"y":2100}` | Matches exact text -> exact contentDescription -> prefix |
-| `set_text_by_label` | `{"id":"...","op":"set_text_by_label","label":"Search","value":"cats"}` | `{}` | Matches exact text -> contentDescription -> prefix and sets editable node |
+| `dump_ui` | *(none)* | `{"nodeCount":N,"truncated":false,"tree":{"id":"...","text":"...","contentDescription":"...","className":"...","viewIdResourceName":"...","bounds":{"l":0,"t":0,"r":1080,"b":2340},"clickable":false,"editable":false,"enabled":true,"focused":false,"children":[...]}}` | Cap 400 nodes / 200 KB |
+| `dump_clickable` | *(none)* | `{"count":N,"nodes":[{"id":"...","text":"...","desc":"...","className":"...","bounds":{"l":...,"t":...,"r":...,"b":...},"focused":false,"editable":false}]}` | Flat list of clickable/editable/focused nodes |
+| `tap_node` | `{"id":"a1b2c3d4e5f6"}` | `{"id":"...","x":540,"y":1200}` | Waits for idle, re-resolves from fresh dump, taps centre; error if gone |
+| `set_text_on_node` | `{"id":"a1b2c3d4e5f6","value":"hi"}` | `{"set":true,"verified":true,"id":"..."}` | Waits for idle, focuses, sets text, verifies |
+| `tap_text` | `{"text":"Send"}` | `{"id":"...","matchedText":"Send","matchedDescription":"","x":950,"y":2100}` | Exact text → contentDescription → prefix |
+| `set_text_by_label` | `{"label":"Search","value":"cats"}` | `{"set":true}` | Matches label and sets editable node |
+| `wait_for_idle` | `{"quietMs":300,"maxMs":3000}` | `{"idle":true,"waitedMs":310}` | Returns when two consecutive dumps match |
+| `scroll_to_text` | `{"text":"Settings","maxSwipes":8,"direction":"down","tap":false}` | `{"found":true,"swipes":2,"id":"...","x":540,"y":900}` | Swipes inside scrollable; never starts in bottom 15% of screen |
+| `scroll_by` | `{"direction":"down"\|"up"\|"left"\|"right","amount":0.5}` | `{"scrolled":true,"direction":"down","amount":0.5}` | Scrolls focused scrollable by fraction; never starts in bottom 15% |
 
-### Audio & Live Listening
-| `op` | Request JSON | Response `data` JSON | Notes |
+### System, Clipboard, Files, OCR, Media, Approval Gate
+| `op` | Request Params | Response `data` | Notes |
 |---|---|---|---|
-| `audio_record` | `{"id":"...","op":"audio_record","seconds":5}` | `{"audio":"<b64>","format":"wav","seconds":5.0,"bytes":160044}` | Mono 16 kHz PCM WAV; cap 60s / 8 MB |
-| `audio_play` | `{"id":"...","op":"audio_play","base64":"<b64>","format":"wav"}` | `{"played":true}` | Plays WAV through speaker |
-| `live_start` | `{"id":"...","op":"live_start"}` | `{"state":"listening"}` | Streams 2s WAV chunks immediately; auto-stops after 10 continuous minutes |
-| `live_stop` | `{"id":"...","op":"live_stop"}` | `{"state":"idle"}` | Releases mic & wake lock; emits `voice_end` |
-| `live_mute` | `{"id":"...","op":"live_mute","muted":true}` | `{"state":"muted"}` | Actually stops & releases `AudioRecord` hardware |
+| `clipboard_get` | *(none)* | `{"text":"..."}` | Reads primary clipboard |
+| `clipboard_set` | `{"text":"..."}` | `{"set":true,"length":N}` | Sets primary clipboard |
+| `wake_screen` | *(none)* | `{"woke":true}` | Display on + 5s `SCREEN_BRIGHT_WAKE_LOCK` |
+| `keep_screen_on` | `{"enabled":true\|false}` | `{"enabled":true}` | Holds `PARTIAL_WAKE_LOCK` + `WifiLock` while connected |
+| `file_pull` | `{"path":"/sdcard/..."}` | `{"name":"...","base64":"..."}` | 8 MB cap; `/sdcard` & app external files dir |
+| `file_push` | `{"path":"/sdcard/...","base64":"..."}` | `{"bytes":N,"path":"..."}` | **Always-approve** (must use `request_approval`) |
+| `shell` | `{"cmd":"uname -a"}` | `{"exitCode":0,"stdout":"...","stderr":""}` | **Always-approve**; 30s timeout; blocklists `rm -rf`, `mkfs`, `dd`, `fastboot`, `su` |
+| `audio_record` | `{"seconds":5}` | `{"audio":"<b64>","format":"wav","seconds":5.0,"bytes":160044}` | Mono 16 kHz WAV, cap 60s / 8 MB |
+| `audio_play` | `{"base64":"<b64>","format":"wav"}` | `{"played":true}` | Plays WAV through speaker |
+| `live_start` / `live_stop` / `live_mute` | `{"muted":true}` (for mute) | `{"state":"listening"\|"idle"\|"muted"}` | 2s WAV chunks; hardware mute; 10-min cap |
+| `stream_start` / `stream_stop` | `{"fps":2,"maxWidth":720,"quality":60}` | `{"streaming":true\|false,...}` | Drop-frame JPEG; refused if Battery Guard active (<15%) |
+| `screen_record_start` / `screen_record_stop` | *(none)* | `{"recording":false,"path":"...","size":N}` | `start` is **Always-approve** + Battery Guard (<15%) |
+| `notifications_since` | `{"ts":0}` | `{"listenerEnabled":true,"notifications":[...]}` | Last 200 notifications in memory |
+| `watchdog_get` / `watchdog_set` | `{"timeoutSec":600}` | `{"timeoutSec":600}` | Inactivity auto-stop timer |
+| `ocr` | `{"maxWidth":1080}` | `{"text":"...","blocks":[{"text":"...","bounds":{"l":0,"t":0,"r":10,"b":10}}],"width":1080,"height":2340}` | Bundled offline ML Kit (Latin); cap 500 blocks / 200 KB |
+| `tap_ocr_text` | `{"text":"Continue"}` | `{"matchedText":"Continue","x":540,"y":1800}` | Exact → prefix; error lists 3 closest matches |
+| `request_approval` | `{"summary":"...","action":{...},"timeoutSec":30}` | `{"approved":true,"timedOut":false,"result":{...}}` | Physical tap required in dialog or Approval Inbox |
 
-### Macros
-| `op` | Request JSON | Response `data` JSON | Notes |
-|---|---|---|---|
-| `macro_list` | `{"id":"...","op":"macro_list"}` | `{"macros":[{"name":"whatsapp_channel_post","description":"...","needsAdjustment":true,"params":["caption","file_path"],"steps":[...]}]}` | Ships 3 templates (`whatsapp_channel_post`, `tiktok_upload_reel`, `facebook_page_post`) |
-| `macro_save` | `{"id":"...","op":"macro_save","macro":{"name":"demo","steps":[{"op":"home"}]}}` | `{"name":"demo","stepCount":1}` | Supported step ops: `launch`, `tap_text`, `tap`, `swipe`, `text`, `key`, `wait`, `wait_for_text`, `set_text_by_label`, `back`, `home`, `screenshot` |
-| `macro_run` | `{"id":"...","op":"macro_run","name":"whatsapp_channel_post","params":{"caption":"Hello","file_path":"/sdcard/a.mp4"}}` | `{"name":"whatsapp_channel_post","stepsExecuted":8}` | Fails fast on first failed step; destructive macros require `request_approval` |
-| `macro_delete` | `{"id":"...","op":"macro_delete","name":"demo"}` | `{"deleted":"demo"}` | Deletes stored macro JSON |
+## 6. Macro Engine & Record Mode
 
-### Screen Streaming, Recording, Notifications, Clipboard, Watchdog, OCR, Approval Gate
-| `op` | Request JSON | Response `data` JSON | Notes |
-|---|---|---|---|
-| `stream_start` | `{"id":"...","op":"stream_start","fps":2,"maxWidth":720,"quality":60}` | `{"streaming":true,"fps":2,"maxWidth":720,"quality":60}` | Drop-frame model; never blocks commands |
-| `stream_stop` | `{"id":"...","op":"stream_stop"}` | `{"streaming":false}` | Stops frame streaming |
-| `notifications_since` | `{"id":"...","op":"notifications_since","ts":0}` | `{"listenerEnabled":true,"notifications":[{"package":"...","appLabel":"...","title":"...","text":"...","postTime":1734500000000}]}` | Last 200 notifications in memory |
-| `clipboard_get` | `{"id":"...","op":"clipboard_get"}` | `{"text":"copied text"}` | Reads primary clipboard text |
-| `clipboard_set` | `{"id":"...","op":"clipboard_set","text":"new text"}` | `{"length":8}` | Writes primary clipboard text |
-| `screen_record_start` | `{"id":"...","op":"screen_record_start"}` | `{"recording":true,"path":"/storage/emulated/0/Android/data/com.instinct.remote/files/Movies/recording_....mp4"}` | **Always-approve** (must use `request_approval`) |
-| `screen_record_stop` | `{"id":"...","op":"screen_record_stop"}` | `{"recording":false,"path":"...","size":1234567}` | Retrievable with `file_pull` |
-| `watchdog_get` | `{"id":"...","op":"watchdog_get"}` | `{"timeoutSec":600}` | Default 600s (10 min) |
-| `watchdog_set` | `{"id":"...","op":"watchdog_set","timeoutSec":600}` | `{"timeoutSec":600}` | Minimum 30s |
-| `ocr` | `{"id":"...","op":"ocr","maxWidth":1080}` | `{"text":"...","blocks":[{"text":"...","bounds":{"l":10,"t":20,"r":200,"b":60}}],"width":1080,"height":2340}` | Bundled offline ML Kit (Latin); cap 500 blocks / 200 KB |
-| `tap_ocr_text` | `{"id":"...","op":"tap_ocr_text","text":"Continue"}` | `{"matchedText":"Continue","x":540,"y":1800}` | Exact then prefix; on failure error lists 3 closest matches |
-| `request_approval` | `{"id":"...","op":"request_approval","summary":"Run uname -a","action":{"op":"shell","cmd":"uname -a"},"timeoutSec":30}` | `{"approved":true,"timedOut":false,"result":{"exitCode":0,"stdout":"...","stderr":""}}` | Full-screen on-device dialog; only a real tap on the phone can approve |
+| `op` | Request Params | Response `data` |
+|---|---|---|
+| `macro_list` | *(none)* | `{"macros":[...]}` |
+| `macro_save` | `{"macro":{"name":"...","steps":[...]}}` | `{"name":"...","stepCount":N}` |
+| `macro_run` | `{"name":"...","params":{"caption":"..."}}` | `{"name":"...","stepsExecuted":N,"stepsSkipped":M,"results":[{"step":0,"op":"...","status":"ok"\|"skipped"}]}` |
+| `macro_delete` | `{"name":"..."}` | `{"deleted":"..."}` |
+| `start_recording` | `{"name":"my_flow"}` | `{"recording":true,"name":"my_flow"}` |
+| `stop_recording` | `{"name":"my_flow"}` | `{"saved":true,"name":"my_flow","stepCount":N,"steps":[...]}` |
 
-## 5. Live Events (Device -> Operator on `instinct/<deviceId>/res`)
+**Supported step ops**: `launch`, `open_url`, `tap_text`, `tap_node`, `set_text_on_node`, `tap`, `swipe`, `scroll_to_text`, `scroll_by`, `back_until`, `long_press`, `long_press_text`, `drag`, `text`, `set_text_by_label`, `clipboard_set`, `key`, `back`, `home`, `wait`, `wait_for_text`, `wait_for_idle`, `is_foreground`, `screenshot`, `chat_send`.
 
-- **Live voice chunk** (published immediately on each 2-second chunk close, never batched):
-  ```json
-  {"event":"voice_chunk","seq":1,"audio":"<base64_wav>","format":"wav","seconds":2.0,"bytes":64044}
-  ```
-- **Live voice end**:
-  ```json
-  {"event":"voice_end","chunks":12,"seconds":24.1}
-  ```
-- **Screen stream frame** (dropped rather than queued if busy):
-  ```json
-  {"event":"frame","seq":1,"jpeg":"<base64_jpeg>","w":720,"h":1560}
-  ```
-- **Live notification**:
-  ```json
-  {"event":"notification","package":"com.whatsapp","appLabel":"WhatsApp","title":"Alice","text":"Hi","postTime":1734500000000}
-  ```
+**Per-step modifiers**:
+- `"when": {"text": "Allow"}` or `{"not_text": "Done"}` — if not satisfied, step is skipped (`status: "skipped"`), not failed.
+- `"retries": 2`, `"retryDelayMs": 500` — retries a failing step before aborting the macro.
+
+## 7. Chat Operations & Live Events
+
+| `op` | Request Params | Response `data` |
+|---|---|---|
+| `chat_send` | `{"text":"Hello from operator"}` | `{"delivered":true,"ts":1734500000000}` |
+| `chat_history` | `{"limit":50}` | `{"messages":[{"role":"operator"\|"me","text":"...","ts":1734500000000}]}` |
+
+### Unsolicited Live Events (`instinct/<deviceId>/res`)
+- `{"event":"chat_message","text":"...","ts":1734500000000}` — sent when user sends a message in the Chat tab.
+- `{"event":"chat_voice","seq":1,"audio":"<b64_wav>","format":"wav","seconds":2.0,"bytes":64044}` — 2s hold-to-talk audio chunks from the Chat tab.
+- `{"event":"voice_chunk","seq":1,"audio":"<b64_wav>","format":"wav","seconds":2.0,"bytes":64044}` — 2s live listening chunks.
+- `{"event":"voice_end","chunks":N,"seconds":T}` — live/chat voice ended.
+- `{"event":"frame","seq":1,"jpeg":"<b64_jpeg>","w":720,"h":1560}` — screen streaming frame.
+- `{"event":"notification","package":"...","appLabel":"...","title":"...","text":"...","postTime":...}` — live mirrored notification.
+- `{"event":"clipboard","text":"...","ts":...}` — sent from the "Copy clipboard to operator" quick action.
+- `{"event":"file_shared","name":"...","path":"...","size":N}` — sent from the in-app file picker so the operator can `file_pull` the path.

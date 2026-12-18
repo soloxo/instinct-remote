@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">إنستنكت ريموت</string>
+    <string name="accessibility_service_label">إدخال إنستنكت ريموت</string>
+    <string name="accessibility_service_description">يسمح لـ إنستنكت ريموت بقراءة واجهة الشاشة وتنفيذ الإيماءات والتمرير وإدخال النصوص عند طلب المشغل.</string>
+    <string name="notification_listener_label">إشعارات إنستنكت ريموت</string>
+
+    <!-- Bottom navigation -->
+    <string name="nav_home">الرئيسية</string>
+    <string name="nav_chat">المحادثة</string>
+    <string name="nav_macros">الماكرو</string>
+    <string name="nav_log">السجل</string>
+
+    <!-- Top bar & status -->
+    <string name="settings">الإعدادات</string>
+    <string name="start_service">تشغيل</string>
+    <string name="stop_service">إيقاف</string>
+    <string name="status_connected">متصل</string>
+    <string name="status_connecting">جارٍ الاتصال…</string>
+    <string name="status_disconnected">غير متصل</string>
+    <string name="tap_to_refresh">اضغط على البطاقة لتحديث الحالة</string>
+    <string name="accessibility_disabled_banner">خدمة إمكانية الوصول غير مفعلة. فعّلها من الإعدادات للتحكم بالواجهة.</string>
+    <string name="enable_now">تفعيل</string>
+
+    <!-- Quick actions -->
+    <string name="quick_actions">إجراءات سريعة</string>
+    <string name="qa_screenshot">لقطة شاشة</string>
+    <string name="qa_record_audio">تسجيل صوت 10 ثوانٍ</string>
+    <string name="qa_read_screen">قراءة نص الشاشة</string>
+    <string name="qa_open_whatsapp">فتح واتساب</string>
+    <string name="qa_open_alafekra">قناة على فكرة</string>
+    <string name="qa_copy_clipboard">إرسال الحافظة للمشغل</string>
+    <string name="qa_send_file">إرسال ملف للمشغل</string>
+
+    <!-- Home extras -->
+    <string name="approval_inbox">صندوق الموافقات</string>
+    <string name="approval_inbox_empty">لا توجد طلبات موافقة معلّقة.</string>
+    <string name="recent_notifications">الإشعارات الأخيرة</string>
+    <string name="notifications_empty">لا توجد إشعارات مسجّلة حتى الآن.</string>
+    <string name="approve">موافقة</string>
+    <string name="deny">رفض</string>
+
+    <!-- Chat -->
+    <string name="chat_empty">لا توجد رسائل بعد. أرسل رسالة أو اضغط مطولاً على الميكروفون للتحدث مع المشغل.</string>
+    <string name="chat_hint">رسالة إلى المشغل…</string>
+    <string name="send">إرسال</string>
+    <string name="hold_to_talk">تحدث</string>
+    <string name="recording_voice">جارٍ تسجيل الصوت…</string>
+
+    <!-- Macros -->
+    <string name="record_new">تسجيل جديد</string>
+    <string name="stop_recording">إيقاف التسجيل</string>
+    <string name="macros_empty">لا توجد وحدات ماكرو محفوظة بعد.</string>
+    <string name="run">تشغيل</string>
+    <string name="rename">إعادة تسمية</string>
+    <string name="duplicate">نسخ</string>
+    <string name="delete">حذف</string>
+    <string name="view_json">عرض JSON</string>
+
+    <!-- Log -->
+    <string name="filter_all">الكل</string>
+    <string name="filter_ok">ناجح</string>
+    <string name="filter_fail">فاشل</string>
+    <string name="log_empty">لا توجد أوامر مسجّلة حتى الآن.</string>
+    <string name="retry">إعادة المحاولة</string>
+
+    <!-- Settings -->
+    <string name="broker_host">خادم الوسيط</string>
+    <string name="broker_port">المنفذ</string>
+    <string name="save">حفظ</string>
+    <string name="device_id">معرّف الجهاز</string>
+    <string name="shared_secret">المفتاح السري</string>
+    <string name="rotate_key">تدوير المفتاح</string>
+    <string name="keep_screen_on">إبقاء الاتصال نشطاً</string>
+    <string name="battery_guard">حماية البطارية (&lt;15%)</string>
+    <string name="theme_dark">الوضع الداكن</string>
+    <string name="language">اللغة</string>
+    <string name="check_update">التحقق من التحديث</string>
+    <string name="alafekra_link">رابط قناة على فكرة</string>
+
+    <!-- Confirmations -->
+    <string name="confirm">تأكيد</string>
+    <string name="cancel">إلغاء</string>
+    <string name="confirm_rotate_key">تدوير المفتاح السري؟ سيتوقف مفتاح المشغل الحالي فوراً.</string>
+    <string name="confirm_delete_macro">هل تريد حذف هذا الماكرو نهائياً؟</string>
+    <string name="confirm_stop_service">هل تريد إيقاف الخدمة والبث والاستماع والتسجيل؟</string>
+</resources>

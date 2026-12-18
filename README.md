@@ -1,19 +1,12 @@
-# Instinct Remote (v2.0.0)
+# Instinct Remote (v2.2.0)
 
-Instinct Remote is an Android remote-control agent (`minSdk 30`, `targetSdk 34`) and matching Python 3 desktop client communicating over an AES-256-GCM encrypted MQTT 3.1.1 TLS relay (default: `broker.hivemq.com:8883`, configurable at runtime).
+Instinct Remote is an Android remote-control agent (`minSdk 30`, `targetSdk 34`, `versionCode 3`) and matching Python 3 desktop client communicating over an AES-256-GCM encrypted MQTT 3.1.1 TLS relay (default: `broker.hivemq.com:8883`, configurable at runtime).
 
-## Key Features
-- **Encrypted MQTT 3.1.1 TLS Relay**: AES-256-GCM (`SHA-256(secret)`, 12-byte random nonce, 16-byte tag), configurable host/port persisted across launches, QR code pairing, and instant **New key** rotation.
-- **UI Tree & Input**: `dump_ui` (cap 400 nodes / 200 KB), `tap_text`, `set_text_by_label`, `tap`, `swipe`, `text`, `key`, `launch`, `apps`.
-- **On-Device Offline OCR**: Bundled ML Kit Text Recognition (`ocr` capped at 500 blocks / 200 KB, `tap_ocr_text` with 3 closest matches on failure). *Note: Google ML Kit v2 provides bundled Latin script offline recognition; ML Kit does not publish an Arabic script artifact on Google Maven.*
-- **Audio & Live Listening**: `audio_record` (mono 16 kHz WAV, cap 60s / 8 MB), `audio_play`, and continuous 2-second chunked live listening (`voice_chunk` / `voice_end`) with real hardware mute and 10-minute continuous safety auto-stop.
-- **Floating Bubble Overlay**: Draggable circular overlay with 3 visual states (Idle / Listening / Muted), tap to start/stop live listening, long-press to mute, expandable panel with elapsed timer, Mute, and **Stop everything**. Returns in idle state after reboot if live was on (never auto-starts listening).
-- **Macros**: On-device JSON macros (`macro_list`, `macro_save`, `macro_run`, `macro_delete`) with 3 starter templates marked as needing adjustment (`whatsapp_channel_post`, `tiktok_upload_reel`, `facebook_page_post`).
-- **Screen Streaming & Recording**: Non-blocking drop-frame JPEG streaming (`stream_start` / `stream_stop`) and `MediaRecorder` MP4 recording (`screen_record_start` / `screen_record_stop`) pullable via `file_pull`.
-- **Notifications & Clipboard**: `NotificationListenerService` (200-entry buffer, `notifications_since`, live `notification` events) and `clipboard_get` / `clipboard_set`.
-- **Human Approval Gate**: `request_approval` displays a full-screen on-device Approve/Deny countdown dialog. Only a physical tap on the phone can approve. `shell`, `file_push`, `screen_record_start`, and destructive macros refuse direct execution and require `request_approval`.
-- **Watchdog & Safety**: Auto-stops live, streaming, and recording and releases microphone & projection after 10 minutes (configurable) with no command or heartbeat. `STOP` / `Stop everything` shuts down everything within 1 second. No wake lock outside an active live listening session.
-- **Self-Update**: Checks GitHub releases at most once per 24h on launch (plus a **Check for update** button), downloads with notification progress, verifies the APK signing certificate matches the installed app (discarding and logging on mismatch), and prompts the standard Android installer.
+## What's New in v2.2.0
+- **Expanded Control Ops**: `open_url`, `is_foreground`, `back_until`, stable-ID `dump_ui` & `dump_clickable`, `tap_node`, `set_text_on_node`, `wait_for_idle`, `scroll_to_text` (safe swipe zone), `scroll_by`, `long_press`, `long_press_text`, `drag`, `wake_screen`, `keep_screen_on` (`PARTIAL_WAKE_LOCK` + `WifiLock`), and reconnect/latency telemetry.
+- **Macro Engine v2**: Per-step `when` (`text` / `not_text` skip conditions), `retries` + `retryDelayMs`, all new control ops, and live **Record Mode** (`start_recording` / `stop_recording`).
+- **Operator Chat**: Persistent two-way chat (`chat_send`, `chat_history`, `chat_message`) plus hold-to-talk `chat_voice` streaming in the Chat tab.
+- **Material 3 Product UI**: Dark theme by default (light option), full Arabic RTL (`values-ar`), 4-tab bottom navigation (**Home**, **Chat**, **Macros**, **Log**), tap-to-refresh top Status Card, 2-column Quick Actions grid, Settings BottomSheet, filterable Command Log with request/response inspector & Retry, Approval Inbox, Recent Notifications mirroring, File Picker sharing, and Battery Guard (<15%).
 
 ## Building the APKs
 
