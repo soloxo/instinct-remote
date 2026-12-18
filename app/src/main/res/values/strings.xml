@@ -2,5 +2,6 @@
 <resources>
     <string name="app_name">Instinct Remote</string>
     <string name="accessibility_service_label">Instinct Remote Input</string>
-    <string name="accessibility_service_description">Allows Instinct Remote to dispatch tap/swipe gestures and set text into the focused input field on remote operator command.</string>
+    <string name="accessibility_service_description">Allows Instinct Remote to inspect the visible UI tree, dispatch tap/swipe gestures, and set text into input fields on remote operator command.</string>
+    <string name="notification_listener_label">Instinct Remote Notifications</string>
 </resources>

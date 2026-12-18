@@ -3,15 +3,18 @@ package com.instinct.remote
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
- * AccessibilityService used strictly for gesture dispatch (tap, swipe),
- * navigation key actions, and setting text into the focused editable node.
+ * AccessibilityService used for UI tree inspection, gesture dispatch (tap, swipe),
+ * navigation key actions, and setting text into editable nodes.
  */
 class InputAccessibilityService : AccessibilityService() {
 
@@ -39,6 +42,247 @@ class InputAccessibilityService : AccessibilityService() {
         }
         super.onDestroy()
     }
+
+    // -------------------------------------------------------------------------
+    // UI Tree Inspection & Node Matching
+    // -------------------------------------------------------------------------
+
+    fun dumpUiTree(): JSONObject {
+        val root = rootInActiveWindow
+            ?: throw IllegalStateException("No active window available for UI dump")
+
+        var nodeCount = 0
+        var estimatedBytes = 0
+        var truncated = false
+
+        fun buildNode(node: AccessibilityNodeInfo): JSONObject? {
+            if (nodeCount >= MAX_UI_NODES || estimatedBytes >= MAX_UI_BYTES) {
+                truncated = true
+                return null
+            }
+            nodeCount++
+
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val boundsObj = JSONObject().apply {
+                put("l", rect.left)
+                put("t", rect.top)
+                put("r", rect.right)
+                put("b", rect.bottom)
+            }
+
+            val text = node.text?.toString() ?: ""
+            val desc = node.contentDescription?.toString() ?: ""
+            val cls = node.className?.toString() ?: ""
+            val resId = node.viewIdResourceName ?: ""
+
+            val obj = JSONObject().apply {
+                put("text", text)
+                put("contentDescription", desc)
+                put("className", cls)
+                put("viewIdResourceName", resId)
+                put("bounds", boundsObj)
+                put("clickable", node.isClickable)
+                put("editable", node.isEditable)
+                put("enabled", node.isEnabled)
+                put("focused", node.isFocused)
+            }
+
+            // Approximate UTF-8 byte footprint to enforce the 200 KB cap cleanly.
+            estimatedBytes += 160 + text.length + desc.length + cls.length + resId.length
+
+            val childrenArr = JSONArray()
+            for (i in 0 until node.childCount) {
+                if (nodeCount >= MAX_UI_NODES || estimatedBytes >= MAX_UI_BYTES) {
+                    truncated = true
+                    break
+                }
+                val child = node.getChild(i) ?: continue
+                try {
+                    val childJson = buildNode(child)
+                    if (childJson != null) {
+                        childrenArr.put(childJson)
+                    }
+                } finally {
+                    @Suppress("DEPRECATION")
+                    child.recycle()
+                }
+            }
+            obj.put("children", childrenArr)
+            return obj
+        }
+
+        return try {
+            val tree = buildNode(root) ?: JSONObject()
+            JSONObject().apply {
+                put("nodeCount", nodeCount)
+                put("truncated", truncated)
+                put("tree", tree)
+            }
+        } finally {
+            @Suppress("DEPRECATION")
+            root.recycle()
+        }
+    }
+
+    /**
+     * Finds a node matching [query] by priority:
+     * 1. Exact text match
+     * 2. Exact contentDescription match
+     * 3. Prefix match on text or contentDescription
+     */
+    private fun collectAllNodes(root: AccessibilityNodeInfo): MutableList<AccessibilityNodeInfo> {
+        val list = mutableListOf<AccessibilityNodeInfo>()
+        fun walk(node: AccessibilityNodeInfo) {
+            if (list.size >= MAX_UI_NODES * 2) return
+            list.add(node)
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child)
+            }
+        }
+        walk(root)
+        return list
+    }
+
+    private fun matchNode(
+        nodes: List<AccessibilityNodeInfo>,
+        query: String,
+        requireEditable: Boolean = false
+    ): AccessibilityNodeInfo? {
+        val q = query.trim()
+        if (q.isEmpty()) return null
+
+        fun eligible(n: AccessibilityNodeInfo): Boolean = !requireEditable || n.isEditable
+
+        // 1. Exact text
+        nodes.firstOrNull { eligible(it) && (it.text?.toString()?.trim() == q) }?.let { return it }
+        nodes.firstOrNull { eligible(it) && (it.text?.toString()?.trim()?.equals(q, ignoreCase = true) == true) }?.let { return it }
+
+        // 2. Exact contentDescription
+        nodes.firstOrNull { eligible(it) && (it.contentDescription?.toString()?.trim() == q) }?.let { return it }
+        nodes.firstOrNull { eligible(it) && (it.contentDescription?.toString()?.trim()?.equals(q, ignoreCase = true) == true) }?.let { return it }
+
+        // 3. Prefix match on text or contentDescription (or hintText if editable)
+        nodes.firstOrNull {
+            eligible(it) && (
+                it.text?.toString()?.trim()?.startsWith(q, ignoreCase = true) == true ||
+                    it.contentDescription?.toString()?.trim()?.startsWith(q, ignoreCase = true) == true ||
+                    (requireEditable && it.hintText?.toString()?.trim()?.startsWith(q, ignoreCase = true) == true)
+                )
+        }?.let { return it }
+
+        return null
+    }
+
+    fun isTextPresent(query: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val nodes = collectAllNodes(root)
+        return try {
+            matchNode(nodes, query, requireEditable = false) != null
+        } finally {
+            nodes.forEach {
+                @Suppress("DEPRECATION")
+                it.recycle()
+            }
+        }
+    }
+
+    suspend fun tapText(query: String): Result<JSONObject> {
+        val root = rootInActiveWindow
+            ?: return Result.failure(IllegalStateException("No active window"))
+        val nodes = collectAllNodes(root)
+        try {
+            val target = matchNode(nodes, query, requireEditable = false)
+                ?: return Result.failure(IllegalStateException("No UI node matching '$query'"))
+
+            val rect = Rect()
+            target.getBoundsInScreen(rect)
+            val cx = rect.centerX()
+            val cy = rect.centerY()
+
+            // Try clicking the node itself or its nearest clickable ancestor first.
+            var clicked = false
+            if (target.isClickable) {
+                clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } else {
+                var parent = target.parent
+                while (parent != null) {
+                    if (parent.isClickable) {
+                        clicked = parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        @Suppress("DEPRECATION")
+                        parent.recycle()
+                        break
+                    }
+                    val next = parent.parent
+                    @Suppress("DEPRECATION")
+                    parent.recycle()
+                    parent = next
+                }
+            }
+
+            if (!clicked) {
+                if (cx >= 0 && cy >= 0) {
+                    performTap(cx, cy).getOrThrow()
+                } else {
+                    return Result.failure(IllegalStateException("Matched node '$query' is not clickable and has invalid bounds"))
+                }
+            }
+
+            return Result.success(JSONObject().apply {
+                put("matchedText", target.text?.toString() ?: "")
+                put("matchedDescription", target.contentDescription?.toString() ?: "")
+                put("x", cx)
+                put("y", cy)
+            })
+        } finally {
+            nodes.forEach {
+                @Suppress("DEPRECATION")
+                it.recycle()
+            }
+        }
+    }
+
+    fun setTextByLabel(label: String, value: String): Result<Unit> {
+        val root = rootInActiveWindow
+            ?: return Result.failure(IllegalStateException("No active window"))
+        val nodes = collectAllNodes(root)
+        try {
+            // First try matching an editable node directly by text/contentDescription/hint.
+            var editableTarget = matchNode(nodes, label, requireEditable = true)
+
+            // Fallback: find a label node and locate the nearest editable sibling/child or next editable node.
+            if (editableTarget == null) {
+                val labelNode = matchNode(nodes, label, requireEditable = false)
+                if (labelNode != null) {
+                    val idx = nodes.indexOf(labelNode)
+                    editableTarget = nodes.drop(idx + 1).firstOrNull { it.isEditable }
+                        ?: nodes.firstOrNull { it.isEditable }
+                }
+            }
+
+            if (editableTarget == null) {
+                return Result.failure(IllegalStateException("No editable node found for label '$label'"))
+            }
+
+            editableTarget.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+            }
+            val ok = editableTarget.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            return if (ok) Result.success(Unit)
+            else Result.failure(IllegalStateException("ACTION_SET_TEXT failed for label '$label'"))
+        } finally {
+            nodes.forEach {
+                @Suppress("DEPRECATION")
+                it.recycle()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Gestures, Text, and Navigation Keys
+    // -------------------------------------------------------------------------
 
     suspend fun performTap(x: Int, y: Int): Result<Unit> {
         if (x < 0 || y < 0) {
@@ -206,6 +450,9 @@ class InputAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val MAX_UI_NODES = 400
+        private const val MAX_UI_BYTES = 200 * 1024
+
         @Volatile
         var instance: InputAccessibilityService? = null
             private set

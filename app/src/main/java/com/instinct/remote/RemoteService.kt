@@ -31,14 +31,20 @@ import org.eclipse.paho.client.mqttv3.MqttClient
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
+import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocketFactory
 import kotlin.math.min
 
 /**
- * Foreground service owning the MQTT TLS connection, AES-256-GCM key,
- * ScreenCaptureService, and CommandDispatcher.
+ * Foreground service owning:
+ *  - MQTT 3.1.1 TLS connection and encrypted event publishing
+ *  - ScreenCaptureService (screenshots, streaming, recording)
+ *  - AudioManagerHelper (audio_record, audio_play, 2s live listening)
+ *  - FloatingBubbleManager (draggable overlay)
+ *  - Watchdog timer (auto-stops live/streaming/recording and releases mic/projection on inactivity)
+ *  - Persistent notification with Mute (when live/streaming) and STOP actions
  */
 class RemoteService : Service() {
 
@@ -49,13 +55,20 @@ class RemoteService : Service() {
     @Volatile
     private lateinit var crypto: CryptoManager
     private lateinit var screenCapture: ScreenCaptureService
+    private lateinit var audioHelper: AudioManagerHelper
+    private lateinit var macroManager: MacroManager
+    private lateinit var ocrManager: OcrManager
+    private lateinit var bubbleManager: FloatingBubbleManager
     private lateinit var dispatcher: CommandDispatcher
 
     private var mqttJob: Job? = null
+    private var watchdogJob: Job? = null
     @Volatile
     private var mqttClient: MqttClient? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val reconnectSignal = AtomicBoolean(false)
+    @Volatile
+    private var hasProjectionPermission = false
 
     override fun onCreate() {
         super.onCreate()
@@ -63,7 +76,50 @@ class RemoteService : Service() {
         deviceId = id
         crypto = CryptoManager(secret)
         screenCapture = ScreenCaptureService(this)
-        dispatcher = CommandDispatcher(this, screenCapture)
+        audioHelper = AudioManagerHelper(this)
+        macroManager = MacroManager(this, screenCapture)
+        ocrManager = OcrManager(screenCapture)
+
+        bubbleManager = FloatingBubbleManager(
+            context = this,
+            onTapToggleLive = {
+                if (AppState.liveState.value == LiveState.IDLE) {
+                    try {
+                        startLiveListening()
+                    } catch (t: Throwable) {
+                        AppState.logCommand("Live start failed: ${t.message}")
+                    }
+                } else {
+                    stopLiveListening("bubble tap")
+                }
+            },
+            onToggleMute = {
+                if (AppState.liveState.value != LiveState.IDLE) {
+                    audioHelper.toggleMute { refreshNotificationAndBubble() }
+                }
+            },
+            onStopEverything = {
+                shutdownNow()
+            }
+        )
+
+        dispatcher = CommandDispatcher(
+            context = this,
+            screenCaptureService = screenCapture,
+            audioHelper = audioHelper,
+            macroManager = macroManager,
+            ocrManager = ocrManager,
+            onStartLive = { startLiveListening() },
+            onStopLive = { reason -> stopLiveListening(reason) },
+            onSetLiveMuted = { muted ->
+                audioHelper.setLiveMuted(muted) { refreshNotificationAndBubble() }
+            },
+            onStartStream = { fps, maxWidth, quality ->
+                startScreenStreaming(fps, maxWidth, quality)
+            },
+            onStopStream = { stopScreenStreaming() }
+        )
+
         createNotificationChannel()
     }
 
@@ -77,6 +133,25 @@ class RemoteService : Service() {
                 reloadConfigAndReconnect()
                 return START_NOT_STICKY
             }
+            ACTION_TOGGLE_MUTE -> {
+                if (AppState.liveState.value != LiveState.IDLE) {
+                    audioHelper.toggleMute { refreshNotificationAndBubble() }
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_RESTORE_BUBBLE_AFTER_BOOT -> {
+                stopping.set(false)
+                promoteForeground(includeProjection = false, includeMicrophone = false)
+                AppState.setServiceRunning(true)
+                AppState.touchActivity()
+                AppState.logCommand("Restored idle floating bubble after reboot (live NOT auto-started)")
+                bubbleManager.show()
+                registerNetworkWatcher()
+                attachNotificationListener()
+                startMqttLoop()
+                startWatchdogLoop()
+                return START_NOT_STICKY
+            }
         }
 
         stopping.set(false)
@@ -88,24 +163,17 @@ class RemoteService : Service() {
             ?: Activity.RESULT_CANCELED
         @Suppress("DEPRECATION")
         val projectionData: Intent? = intent?.getParcelableExtra(EXTRA_PROJECTION_DATA)
-        val hasProjection = resultCode == Activity.RESULT_OK && projectionData != null
+        hasProjectionPermission = resultCode == Activity.RESULT_OK && projectionData != null
 
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgsType = if (hasProjection) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            }
-            startForeground(NOTIFICATION_ID, notification, fgsType)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        promoteForeground(
+            includeProjection = hasProjectionPermission,
+            includeMicrophone = audioHelper.hasRecordPermission()
+        )
 
         AppState.setServiceRunning(true)
+        AppState.touchActivity()
 
-        if (hasProjection && projectionData != null) {
+        if (hasProjectionPermission && projectionData != null) {
             try {
                 val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 val projection = mpm.getMediaProjection(resultCode, projectionData)
@@ -113,15 +181,146 @@ class RemoteService : Service() {
                     screenCapture.start(projection)
                 }
             } catch (t: Throwable) {
+                hasProjectionPermission = false
                 AppState.logCommand("MediaProjection init failed: ${t.message}")
             }
         } else {
-            AppState.logCommand("Started without MediaProjection (screenshot disabled)")
+            AppState.logCommand("Started without MediaProjection (screenshot/stream/record disabled)")
         }
 
+        bubbleManager.show()
         registerNetworkWatcher()
+        attachNotificationListener()
         startMqttLoop()
+        startWatchdogLoop()
         return START_NOT_STICKY
+    }
+
+    private fun promoteForeground(includeProjection: Boolean, includeMicrophone: Boolean) {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            if (includeProjection) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            if (includeMicrophone && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            try {
+                startForeground(NOTIFICATION_ID, notification, fgsType)
+            } catch (_: SecurityException) {
+                // Fallback if microphone/projection FGS eligibility is restricted by OS state
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startLiveListening() {
+        if (!audioHelper.hasRecordPermission()) {
+            throw SecurityException("RECORD_AUDIO permission not granted")
+        }
+        promoteForeground(includeProjection = hasProjectionPermission && screenCapture.isReady(), includeMicrophone = true)
+        audioHelper.startLive(
+            onChunk = { seq, b64, sec, bytes ->
+                val evt = JSONObject().apply {
+                    put("event", "voice_chunk")
+                    put("seq", seq)
+                    put("audio", b64)
+                    put("format", "wav")
+                    put("seconds", sec)
+                    put("bytes", bytes)
+                }
+                publishEncryptedEvent(evt)
+            },
+            onEnd = { chunks, totalSec ->
+                val evt = JSONObject().apply {
+                    put("event", "voice_end")
+                    put("chunks", chunks)
+                    put("seconds", totalSec)
+                }
+                publishEncryptedEvent(evt)
+            },
+            onStateChanged = {
+                refreshNotificationAndBubble()
+            }
+        )
+    }
+
+    private fun stopLiveListening(reason: String) {
+        audioHelper.stopLive(reason) {
+            refreshNotificationAndBubble()
+        }
+    }
+
+    private fun startScreenStreaming(fps: Double, maxWidth: Int, quality: Int) {
+        screenCapture.startStream(fps, maxWidth, quality) { seq, jpegB64, w, h ->
+            val evt = JSONObject().apply {
+                put("event", "frame")
+                put("seq", seq)
+                put("jpeg", jpegB64)
+                put("w", w)
+                put("h", h)
+            }
+            publishEncryptedEvent(evt)
+        }
+        refreshNotificationAndBubble()
+    }
+
+    private fun stopScreenStreaming() {
+        screenCapture.stopStream()
+        refreshNotificationAndBubble()
+    }
+
+    private fun attachNotificationListener() {
+        RemoteNotificationListener.liveCallback = { entry ->
+            if (!stopping.get()) {
+                serviceScope.launch {
+                    publishEncryptedEvent(entry.toJson(asEvent = true))
+                }
+            }
+        }
+    }
+
+    private fun publishEncryptedEvent(eventObj: JSONObject) {
+        val client = mqttClient ?: return
+        if (!client.isConnected || stopping.get()) return
+        try {
+            val encrypted = crypto.encrypt(eventObj.toString().toByteArray(Charsets.UTF_8))
+            val msg = MqttMessage(encrypted.toByteArray(Charsets.UTF_8)).apply {
+                qos = 1
+                isRetained = false
+            }
+            client.publish("instinct/$deviceId/res", msg)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun startWatchdogLoop() {
+        if (watchdogJob?.isActive == true) return
+        watchdogJob = serviceScope.launch {
+            while (isActive && !stopping.get()) {
+                delay(15_000L)
+                val timeoutMs = AppState.getWatchdogTimeoutSec(this@RemoteService) * 1000L
+                val idleMs = System.currentTimeMillis() - AppState.lastActivityMs.get()
+                val anyMediaActive = AppState.liveState.value != LiveState.IDLE ||
+                    AppState.streamingActive.value ||
+                    AppState.recordingActive.value ||
+                    screenCapture.isReady()
+
+                if (anyMediaActive && idleMs >= timeoutMs) {
+                    val reason = "Watchdog inactivity timeout (${timeoutMs / 1000}s with no command or heartbeat)"
+                    AppState.logCommand("WATCHDOG: $reason — stopping live/stream/record and releasing mic & projection")
+                    stopLiveListening(reason)
+                    screenCapture.stopStream()
+                    screenCapture.stopRecordingQuietly()
+                    screenCapture.stop()
+                    hasProjectionPermission = false
+                    refreshNotificationAndBubble()
+                }
+            }
+        }
     }
 
     private fun reloadConfigAndReconnect() {
@@ -206,7 +405,6 @@ class RemoteService : Service() {
                 AppState.setConnectionStatus("disconnected")
                 reconnectSignal.set(false)
 
-                // Wait for backoff or immediate network recovery signal.
                 var waited = 0L
                 while (waited < backoffMs && !stopping.get() && !reconnectSignal.get()) {
                     delay(250L)
@@ -226,7 +424,6 @@ class RemoteService : Service() {
         val decryptedJson = try {
             String(currentCrypto.decrypt(rawPayload), Charsets.UTF_8)
         } catch (t: Throwable) {
-            // Reject and log any command that fails to decrypt or authenticate.
             AppState.logCommand("REJECTED unauthenticated/invalid payload: ${t.javaClass.simpleName}")
             return
         }
@@ -293,12 +490,14 @@ class RemoteService : Service() {
         if (!stopping.compareAndSet(false, true)) return
         AppState.setConnectionStatus("disconnected")
         AppState.setServiceRunning(false)
-        AppState.logCommand("STOP requested - shutting down")
+        AppState.logCommand("STOP requested - shutting down everything")
 
+        RemoteNotificationListener.liveCallback = null
         unregisterNetworkWatcher()
+        audioHelper.stopLive("STOP requested") {}
         screenCapture.stop()
+        bubbleManager.hide()
 
-        // Close MQTT on a fast daemon thread so STOP completes well within 1 second.
         val client = mqttClient
         mqttClient = null
         if (client != null) {
@@ -313,6 +512,7 @@ class RemoteService : Service() {
             }.start()
         }
 
+        watchdogJob?.cancel()
         mqttJob?.cancel()
         serviceScope.cancel()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -338,6 +538,14 @@ class RemoteService : Service() {
         nm.createNotificationChannel(channel)
     }
 
+    private fun refreshNotificationAndBubble() {
+        bubbleManager.refresh()
+        if (AppState.serviceRunning.value && !stopping.get()) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIFICATION_ID, buildNotification())
+        }
+    }
+
     private fun buildNotification(): Notification {
         val openIntent = Intent(this, MainActivity::class.java)
         val openPending = PendingIntent.getActivity(
@@ -357,20 +565,50 @@ class RemoteService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val liveState = AppState.liveState.value
+        val streaming = AppState.streamingActive.value
+        val statusParts = mutableListOf<String>()
+        if (liveState == LiveState.LISTENING) statusParts.add("LIVE MIC")
+        if (liveState == LiveState.MUTED) statusParts.add("MIC MUTED")
+        if (streaming) statusParts.add("STREAMING")
+        if (AppState.recordingActive.value) statusParts.add("RECORDING")
+        val contentText = if (statusParts.isEmpty()) {
+            "Device ID: $deviceId"
+        } else {
+            "${statusParts.joinToString(" • ")} | ID: $deviceId"
+        }
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Instinct Remote Active")
-            .setContentText("Device ID: $deviceId")
+            .setContentText(contentText)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
             .setContentIntent(openPending)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "STOP", stopPending)
-            .build()
+
+        if (liveState != LiveState.IDLE || streaming) {
+            val muteIntent = Intent(this, RemoteService::class.java).apply {
+                action = ACTION_TOGGLE_MUTE
+            }
+            val mutePending = PendingIntent.getService(
+                this,
+                2,
+                muteIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val muteLabel = if (liveState == LiveState.MUTED) "UNMUTE" else "MUTE"
+            builder.addAction(android.R.drawable.ic_lock_silent_mode, muteLabel, mutePending)
+        }
+
+        builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "STOP", stopPending)
+        return builder.build()
     }
 
     companion object {
         const val ACTION_START = "com.instinct.remote.ACTION_START"
         const val ACTION_STOP = "com.instinct.remote.ACTION_STOP"
         const val ACTION_RELOAD_CONFIG = "com.instinct.remote.ACTION_RELOAD_CONFIG"
+        const val ACTION_TOGGLE_MUTE = "com.instinct.remote.ACTION_TOGGLE_MUTE"
+        const val ACTION_RESTORE_BUBBLE_AFTER_BOOT = "com.instinct.remote.ACTION_RESTORE_BUBBLE_AFTER_BOOT"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_PROJECTION_DATA = "projection_data"
 

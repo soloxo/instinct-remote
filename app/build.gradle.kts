@@ -45,8 +45,8 @@ android {
         applicationId = "com.instinct.remote"
         minSdk = 30
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
     }
 
     signingConfigs {
@@ -68,7 +68,6 @@ android {
             )
         }
         getByName("debug") {
-            // Produce an unsigned debug APK as requested
             signingConfig = null
         }
     }
@@ -101,4 +100,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5")
     implementation("com.google.zxing:core:3.5.3")
+    // Bundled offline ML Kit text recognition (Latin script)
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 }

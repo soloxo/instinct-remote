@@ -30,11 +30,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var deviceId: String
     private lateinit var secret: String
+    private lateinit var selfUpdater: SelfUpdater
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
         requestMediaProjectionAndStart()
+    }
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        updatePermissionButtons()
+        Toast.makeText(
+            this,
+            if (granted) "Microphone permission granted" else "Microphone permission denied",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private val mediaProjectionLauncher = registerForActivityResult(
@@ -55,6 +67,8 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        selfUpdater = SelfUpdater(this)
+
         val creds = AppState.getOrCreateCredentials(this)
         deviceId = creds.first
         secret = creds.second
@@ -74,6 +88,35 @@ class MainActivity : AppCompatActivity() {
                 data = Uri.parse("package:$packageName")
             }
             startActivity(intent)
+        }
+
+        binding.btnOverlaySettings.setOnClickListener {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        }
+
+        binding.btnNotifListenerSettings.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+
+        binding.btnMicPermission.setOnClickListener {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+
+        binding.btnCheckUpdate.setOnClickListener {
+            binding.btnCheckUpdate.isEnabled = false
+            lifecycleScope.launch {
+                val res = try {
+                    selfUpdater.checkForUpdate(force = true)
+                } catch (t: Throwable) {
+                    SelfUpdater.UpdateCheckResult("Update check error: ${t.message}", false)
+                }
+                binding.btnCheckUpdate.isEnabled = true
+                Toast.makeText(this@MainActivity, res.status, Toast.LENGTH_LONG).show()
+            }
         }
 
         binding.btnSaveBroker.setOnClickListener {
@@ -109,12 +152,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         observeState()
+
+        // Automatic update check on launch (at most once per 24 hours).
+        lifecycleScope.launch {
+            try {
+                selfUpdater.checkForUpdate(force = false)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
         updateAccessibilityStatus()
-        updateStorageButton()
+        updatePermissionButtons()
     }
 
     private fun refreshCredentialsUi() {
@@ -190,14 +241,23 @@ class MainActivity : AppCompatActivity() {
             binding.tvAccessibilityStatus.setTextColor(Color.parseColor("#0F9D58"))
         } else {
             binding.tvAccessibilityStatus.text =
-                "Accessibility Service: NOT ENABLED (tap, swipe, text, key will fail)"
+                "Accessibility Service: NOT ENABLED (UI tree, gestures, text, keys will fail)"
             binding.tvAccessibilityStatus.setTextColor(Color.parseColor("#C62828"))
         }
     }
 
-    private fun updateStorageButton() {
-        val hasAllFiles = Environment.isExternalStorageManager()
-        binding.btnStorageSettings.text = if (hasAllFiles) "Storage: Granted" else "Storage Access"
+    private fun updatePermissionButtons() {
+        binding.btnStorageSettings.text =
+            if (Environment.isExternalStorageManager()) "Storage: Granted" else "Storage Access"
+        binding.btnOverlaySettings.text =
+            if (Settings.canDrawOverlays(this)) "Overlay: Granted" else "Overlay Bubble"
+        binding.btnNotifListenerSettings.text =
+            if (RemoteNotificationListener.isConnected) "Notifs: Enabled" else "Notifications"
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        binding.btnMicPermission.text = if (hasMic) "Mic: Granted" else "Microphone"
     }
 
     private fun generateQrBitmap(deviceId: String, secret: String, host: String, port: Int): Bitmap {

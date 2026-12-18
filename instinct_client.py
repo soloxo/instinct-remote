@@ -283,6 +283,14 @@ class InstinctClient:
             print(f"[warn] Dropped unauthenticated/invalid response: {exc}", file=sys.stderr)
             return
 
+        if "event" in resp:
+            if self.event_callback is not None:
+                try:
+                    self.event_callback(resp)
+                except Exception as exc:
+                    print(f"[warn] Event callback error: {exc}", file=sys.stderr)
+            return
+
         req_id = resp.get("id")
         with self._lock:
             q = self._pending.get(req_id)
@@ -341,6 +349,7 @@ class InstinctClient:
             raise RuntimeError(resp.get("error") or f"Command '{op}' failed")
         return resp.get("data", {})
 
+    # --- Base ops ---
     def ping(self) -> dict:
         return self._send_command("ping")
 
@@ -396,6 +405,89 @@ class InstinctClient:
     def shell(self, cmd: str) -> dict:
         return self._send_command("shell", {"cmd": cmd}, timeout=35.0)
 
+    # --- v2 ops ---
+    def dump_ui(self) -> dict:
+        return self._send_command("dump_ui")
+
+    def tap_text(self, text: str) -> dict:
+        return self._send_command("tap_text", {"text": text})
+
+    def set_text_by_label(self, label: str, value: str) -> dict:
+        return self._send_command("set_text_by_label", {"label": label, "value": value})
+
+    def audio_record(self, seconds: float, out_path: str | None = None) -> dict:
+        data = self._send_command("audio_record", {"seconds": float(seconds)}, timeout=seconds + 15.0)
+        if out_path:
+            with open(out_path, "wb") as f:
+                f.write(base64.b64decode(data["audio"]))
+        return data
+
+    def audio_play(self, wav_path: str) -> dict:
+        with open(wav_path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        return self._send_command("audio_play", {"base64": b64, "format": "wav"}, timeout=70.0)
+
+    def live_start(self) -> dict:
+        return self._send_command("live_start")
+
+    def live_stop(self) -> dict:
+        return self._send_command("live_stop")
+
+    def live_mute(self, muted: bool = True) -> dict:
+        return self._send_command("live_mute", {"muted": bool(muted)})
+
+    def macro_list(self) -> dict:
+        return self._send_command("macro_list")
+
+    def macro_save(self, macro: dict) -> dict:
+        return self._send_command("macro_save", {"macro": macro})
+
+    def macro_run(self, name: str, params: dict | None = None) -> dict:
+        return self._send_command("macro_run", {"name": name, "params": params or {}}, timeout=125.0)
+
+    def macro_delete(self, name: str) -> dict:
+        return self._send_command("macro_delete", {"name": name})
+
+    def stream_start(self, fps: float = 2.0, max_width: int = 720, quality: int = 60) -> dict:
+        return self._send_command("stream_start", {"fps": fps, "maxWidth": max_width, "quality": quality})
+
+    def stream_stop(self) -> dict:
+        return self._send_command("stream_stop")
+
+    def notifications_since(self, ts: int = 0) -> dict:
+        return self._send_command("notifications_since", {"ts": int(ts)})
+
+    def clipboard_get(self) -> dict:
+        return self._send_command("clipboard_get")
+
+    def clipboard_set(self, text: str) -> dict:
+        return self._send_command("clipboard_set", {"text": text})
+
+    def screen_record_start(self) -> dict:
+        return self._send_command("screen_record_start")
+
+    def screen_record_stop(self) -> dict:
+        return self._send_command("screen_record_stop")
+
+    def watchdog_get(self) -> dict:
+        return self._send_command("watchdog_get")
+
+    def watchdog_set(self, timeout_sec: int) -> dict:
+        return self._send_command("watchdog_set", {"timeoutSec": int(timeout_sec)})
+
+    def ocr(self, max_width: int = 1080) -> dict:
+        return self._send_command("ocr", {"maxWidth": int(max_width)}, timeout=20.0)
+
+    def tap_ocr_text(self, text: str) -> dict:
+        return self._send_command("tap_ocr_text", {"text": text}, timeout=20.0)
+
+    def request_approval(self, summary: str, action: dict, timeout_sec: int = 30) -> dict:
+        return self._send_command(
+            "request_approval",
+            {"summary": summary, "action": action, "timeoutSec": int(timeout_sec)},
+            timeout=timeout_sec + 45.0,
+        )
+
 
 def main():
     parser = argparse.ArgumentParser(description="Instinct Remote Desktop Client")
@@ -443,6 +535,64 @@ def main():
     p_shell = sub.add_parser("shell")
     p_shell.add_argument("cmd")
 
+    sub.add_parser("dump_ui")
+
+    p_tt = sub.add_parser("tap_text")
+    p_tt.add_argument("text")
+
+    p_stl = sub.add_parser("set_text_by_label")
+    p_stl.add_argument("label")
+    p_stl.add_argument("value")
+
+    p_ar = sub.add_parser("audio_record")
+    p_ar.add_argument("seconds", type=float)
+    p_ar.add_argument("out", help="Output WAV path")
+
+    p_ap = sub.add_parser("audio_play")
+    p_ap.add_argument("wav", help="Input WAV path")
+
+    sub.add_parser("live_start")
+    sub.add_parser("live_stop")
+    p_lm = sub.add_parser("live_mute")
+    p_lm.add_argument("muted", choices=["true", "false"])
+
+    sub.add_parser("macro_list")
+    p_mr = sub.add_parser("macro_run")
+    p_mr.add_argument("name")
+    p_mr.add_argument("--params", default="{}", help="JSON object of macro params")
+    p_md = sub.add_parser("macro_delete")
+    p_md.add_argument("name")
+
+    p_ss = sub.add_parser("stream_start")
+    p_ss.add_argument("--fps", type=float, default=2.0)
+    p_ss.add_argument("--max-width", type=int, default=720)
+    p_ss.add_argument("--quality", type=int, default=60)
+    sub.add_parser("stream_stop")
+
+    p_ns = sub.add_parser("notifications_since")
+    p_ns.add_argument("ts", type=int, nargs="?", default=0)
+
+    sub.add_parser("clipboard_get")
+    p_cs = sub.add_parser("clipboard_set")
+    p_cs.add_argument("text")
+
+    sub.add_parser("screen_record_start")
+    sub.add_parser("screen_record_stop")
+
+    sub.add_parser("watchdog_get")
+    p_ws = sub.add_parser("watchdog_set")
+    p_ws.add_argument("timeout_sec", type=int)
+
+    p_ocr = sub.add_parser("ocr")
+    p_ocr.add_argument("--max-width", type=int, default=1080)
+    p_toc = sub.add_parser("tap_ocr_text")
+    p_toc.add_argument("text")
+
+    p_ra = sub.add_parser("request_approval")
+    p_ra.add_argument("summary")
+    p_ra.add_argument("action_json", help="JSON object for the action to execute on approval")
+    p_ra.add_argument("--timeout-sec", type=int, default=30)
+
     args = parser.parse_args()
 
     with InstinctClient(args.device_id, args.secret, broker=args.host, port=args.port) as client:
@@ -474,6 +624,53 @@ def main():
             if res.get("stderr"):
                 print(res["stderr"], end="", file=sys.stderr)
             sys.exit(res.get("exitCode", 0))
+        elif args.command == "dump_ui":
+            print(json.dumps(client.dump_ui(), indent=2))
+        elif args.command == "tap_text":
+            print(json.dumps(client.tap_text(args.text), indent=2))
+        elif args.command == "set_text_by_label":
+            print(json.dumps(client.set_text_by_label(args.label, args.value), indent=2))
+        elif args.command == "audio_record":
+            res = client.audio_record(args.seconds, args.out)
+            print(f"Saved WAV to {args.out} ({res['seconds']:.2f}s, {res['bytes']} bytes)")
+        elif args.command == "audio_play":
+            print(json.dumps(client.audio_play(args.wav), indent=2))
+        elif args.command == "live_start":
+            print(json.dumps(client.live_start(), indent=2))
+        elif args.command == "live_stop":
+            print(json.dumps(client.live_stop(), indent=2))
+        elif args.command == "live_mute":
+            print(json.dumps(client.live_mute(args.muted == "true"), indent=2))
+        elif args.command == "macro_list":
+            print(json.dumps(client.macro_list(), indent=2))
+        elif args.command == "macro_run":
+            print(json.dumps(client.macro_run(args.name, json.loads(args.params)), indent=2))
+        elif args.command == "macro_delete":
+            print(json.dumps(client.macro_delete(args.name), indent=2))
+        elif args.command == "stream_start":
+            print(json.dumps(client.stream_start(args.fps, args.max_width, args.quality), indent=2))
+        elif args.command == "stream_stop":
+            print(json.dumps(client.stream_stop(), indent=2))
+        elif args.command == "notifications_since":
+            print(json.dumps(client.notifications_since(args.ts), indent=2))
+        elif args.command == "clipboard_get":
+            print(json.dumps(client.clipboard_get(), indent=2))
+        elif args.command == "clipboard_set":
+            print(json.dumps(client.clipboard_set(args.text), indent=2))
+        elif args.command == "screen_record_start":
+            print(json.dumps(client.screen_record_start(), indent=2))
+        elif args.command == "screen_record_stop":
+            print(json.dumps(client.screen_record_stop(), indent=2))
+        elif args.command == "watchdog_get":
+            print(json.dumps(client.watchdog_get(), indent=2))
+        elif args.command == "watchdog_set":
+            print(json.dumps(client.watchdog_set(args.timeout_sec), indent=2))
+        elif args.command == "ocr":
+            print(json.dumps(client.ocr(args.max_width), indent=2))
+        elif args.command == "tap_ocr_text":
+            print(json.dumps(client.tap_ocr_text(args.text), indent=2))
+        elif args.command == "request_approval":
+            print(json.dumps(client.request_approval(args.summary, json.loads(args.action_json), args.timeout_sec), indent=2))
 
 
 if __name__ == "__main__":
