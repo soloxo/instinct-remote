@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Instinct Remote</string>
+    <string name="accessibility_service_label">Instinct Remote Input</string>
+    <string name="accessibility_service_description">Allows Instinct Remote to dispatch tap/swipe gestures and set text into the focused input field on remote operator command.</string>
+</resources>

@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""
+Instinct Remote - Python 3 Desktop Client
+Uses only the Python standard library plus paho-mqtt.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import queue
+import ssl
+import struct
+import sys
+import threading
+import uuid
+import paho.mqtt.client as mqtt
+
+BROKER_HOST = "broker.hivemq.com"
+BROKER_PORT = 8883
+
+# ---------------------------------------------------------------------------
+# Pure-Python AES-256-GCM (NIST FIPS 197 + NIST SP 800-38D)
+# ---------------------------------------------------------------------------
+
+_SBOX = (
+    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+    0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+    0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+    0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+    0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+    0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+    0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+    0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+    0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+    0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+    0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+    0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+    0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+    0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+    0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+)
+
+_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40)
+
+
+def _xtime(a: int) -> int:
+    return ((a << 1) ^ 0x1B) & 0xFF if (a & 0x80) else (a << 1) & 0xFF
+
+
+def _build_t_tables():
+    te0, te1, te2, te3 = [], [], [], []
+    for i in range(256):
+        s = _SBOX[i]
+        s2 = _xtime(s)
+        s3 = s2 ^ s
+        w0 = (s2 << 24) | (s << 16) | (s << 8) | s3
+        te0.append(w0)
+        te1.append(((w0 >> 8) | (w0 << 24)) & 0xFFFFFFFF)
+        te2.append(((w0 >> 16) | (w0 << 16)) & 0xFFFFFFFF)
+        te3.append(((w0 >> 24) | (w0 << 8)) & 0xFFFFFFFF)
+    return tuple(te0), tuple(te1), tuple(te2), tuple(te3)
+
+
+_TE0, _TE1, _TE2, _TE3 = _build_t_tables()
+
+
+class _AES256:
+    def __init__(self, key: bytes):
+        if len(key) != 32:
+            raise ValueError("AES-256 requires a 32-byte key")
+        rk = list(struct.unpack(">8I", key))
+        for i in range(8, 60):
+            temp = rk[i - 1]
+            if i % 8 == 0:
+                temp = (
+                    (_SBOX[(temp >> 16) & 0xFF] << 24)
+                    | (_SBOX[(temp >> 8) & 0xFF] << 16)
+                    | (_SBOX[temp & 0xFF] << 8)
+                    | _SBOX[(temp >> 24) & 0xFF]
+                ) ^ (_RCON[(i // 8) - 1] << 24)
+            elif i % 8 == 4:
+                temp = (
+                    (_SBOX[(temp >> 24) & 0xFF] << 24)
+                    | (_SBOX[(temp >> 16) & 0xFF] << 16)
+                    | (_SBOX[(temp >> 8) & 0xFF] << 8)
+                    | _SBOX[temp & 0xFF]
+                )
+            rk.append(rk[i - 8] ^ temp)
+        self.rk = rk
+
+    def encrypt_block(self, block: bytes) -> bytes:
+        rk = self.rk
+        s0, s1, s2, s3 = struct.unpack(">4I", block)
+        s0 ^= rk[0]
+        s1 ^= rk[1]
+        s2 ^= rk[2]
+        s3 ^= rk[3]
+
+        te0, te1, te2, te3 = _TE0, _TE1, _TE2, _TE3
+        for r in range(1, 14):
+            base = r * 4
+            t0 = te0[s0 >> 24] ^ te1[(s1 >> 16) & 0xFF] ^ te2[(s2 >> 8) & 0xFF] ^ te3[s3 & 0xFF] ^ rk[base]
+            t1 = te0[s1 >> 24] ^ te1[(s2 >> 16) & 0xFF] ^ te2[(s3 >> 8) & 0xFF] ^ te3[s0 & 0xFF] ^ rk[base + 1]
+            t2 = te0[s2 >> 24] ^ te1[(s3 >> 16) & 0xFF] ^ te2[(s0 >> 8) & 0xFF] ^ te3[s1 & 0xFF] ^ rk[base + 2]
+            t3 = te0[s3 >> 24] ^ te1[(s0 >> 16) & 0xFF] ^ te2[(s1 >> 8) & 0xFF] ^ te3[s2 & 0xFF] ^ rk[base + 3]
+            s0, s1, s2, s3 = t0, t1, t2, t3
+
+        sbox = _SBOX
+        base = 56
+        o0 = ((sbox[s0 >> 24] << 24) | (sbox[(s1 >> 16) & 0xFF] << 16) | (sbox[(s2 >> 8) & 0xFF] << 8) | sbox[s3 & 0xFF]) ^ rk[base]
+        o1 = ((sbox[s1 >> 24] << 24) | (sbox[(s2 >> 16) & 0xFF] << 16) | (sbox[(s3 >> 8) & 0xFF] << 8) | sbox[s0 & 0xFF]) ^ rk[base + 1]
+        o2 = ((sbox[s2 >> 24] << 24) | (sbox[(s3 >> 16) & 0xFF] << 16) | (sbox[(s0 >> 8) & 0xFF] << 8) | sbox[s1 & 0xFF]) ^ rk[base + 2]
+        o3 = ((sbox[s3 >> 24] << 24) | (sbox[(s0 >> 16) & 0xFF] << 16) | (sbox[(s1 >> 8) & 0xFF] << 8) | sbox[s2 & 0xFF]) ^ rk[base + 3]
+        return struct.pack(">4I", o0, o1, o2, o3)
+
+
+def _gf_mul(x: int, y: int) -> int:
+    z = 0
+    v = y
+    for i in range(127, -1, -1):
+        if (x >> i) & 1:
+            z ^= v
+        if v & 1:
+            v = (v >> 1) ^ (0xE1 << 120)
+        else:
+            v >>= 1
+    return z
+
+
+class _AES256GCM:
+    def __init__(self, key: bytes):
+        self.aes = _AES256(key)
+        self.h = int.from_bytes(self.aes.encrypt_block(b"\x00" * 16), "big")
+        # Precompute 4-bit Shoup table for fast GHASH
+        self.table = [0] * 16
+        self.table[8] = self.h
+        h = self.h
+        for i in (4, 2, 1):
+            if h & 1:
+                h = (h >> 1) ^ (0xE1 << 120)
+            else:
+                h >>= 1
+            self.table[i] = h
+        for i in (2, 4, 8):
+            for j in range(1, i):
+                self.table[i + j] = self.table[i] ^ self.table[j]
+
+    def _ghash_mul(self, x: int) -> int:
+        # Multiply x by H in GF(2^128) using 4-bit table
+        z = 0
+        # Precompute R table for 4-bit reduction
+        for shift in range(0, 128, 4):
+            nibble = (x >> shift) & 0xF
+            # Shift z right by 4 with reduction
+            rem = z & 0xF
+            z >>= 4
+            # Reduction polynomial 0xE100...000
+            for bit in range(4):
+                if (rem >> bit) & 1:
+                    z ^= (0xE1 << (120 - 3 + bit))
+            z ^= self.table[nibble]
+        return z
+
+    def _ghash(self, data: bytes) -> bytes:
+        # Fallback-safe exact GHASH over 16-byte blocks
+        y = 0
+        h = self.h
+        for off in range(0, len(data), 16):
+            blk = data[off:off + 16]
+            if len(blk) < 16:
+                blk = blk + b"\x00" * (16 - len(blk))
+            y ^= int.from_bytes(blk, "big")
+            y = _gf_mul(y, h)
+        # Length block: len(AAD)=0 bits, len(C)=len(data)*8 bits
+        len_block = struct.pack(">QQ", 0, len(data) * 8)
+        y ^= int.from_bytes(len_block, "big")
+        y = _gf_mul(y, h)
+        return y.to_bytes(16, "big")
+
+    def _gctr(self, j0: bytes, data: bytes) -> bytes:
+        prefix = j0[:12]
+        counter = int.from_bytes(j0[12:], "big")
+        out = bytearray(len(data))
+        enc_block = self.aes.encrypt_block
+        for off in range(0, len(data), 16):
+            counter = (counter + 1) & 0xFFFFFFFF
+            cb = prefix + counter.to_bytes(4, "big")
+            ks = enc_block(cb)
+            chunk = data[off:off + 16]
+            for i in range(len(chunk)):
+                out[off + i] = chunk[i] ^ ks[i]
+        return bytes(out)
+
+    def encrypt(self, plaintext: bytes) -> str:
+        nonce = os.urandom(12)
+        j0 = nonce + b"\x00\x00\x00\x01"
+        ciphertext = self._gctr(j0, plaintext)
+        s = self._ghash(ciphertext)
+        e_j0 = self.aes.encrypt_block(j0)
+        tag = bytes(a ^ b for a, b in zip(s, e_j0))
+        return base64.b64encode(nonce + ciphertext + tag).decode("ascii")
+
+    def decrypt(self, b64_payload: str) -> bytes:
+        raw = base64.b64decode(b64_payload.strip())
+        if len(raw) < 28:
+            raise ValueError(f"Payload too short ({len(raw)} bytes)")
+        nonce = raw[:12]
+        ciphertext = raw[12:-16]
+        tag = raw[-16:]
+
+        j0 = nonce + b"\x00\x00\x00\x01"
+        s = self._ghash(ciphertext)
+        e_j0 = self.aes.encrypt_block(j0)
+        expected_tag = bytes(a ^ b for a, b in zip(s, e_j0))
+
+        # Constant-time tag comparison
+        diff = 0
+        for a, b in zip(tag, expected_tag):
+            diff |= a ^ b
+        if diff != 0:
+            raise ValueError("AES-GCM authentication failed (bad tag or wrong secret)")
+
+        return self._gctr(j0, ciphertext)
+
+
+# ---------------------------------------------------------------------------
+# Instinct Remote Client
+# ---------------------------------------------------------------------------
+
+class InstinctClient:
+    def __init__(self, device_id: str, secret: str, broker: str = BROKER_HOST, port: int = BROKER_PORT):
+        self.device_id = device_id.strip()
+        key = hashlib.sha256(secret.encode("utf-8")).digest()
+        self.crypto = _AES256GCM(key)
+        self.cmd_topic = f"instinct/{self.device_id}/cmd"
+        self.res_topic = f"instinct/{self.device_id}/res"
+        self.broker = broker
+        self.port = port
+
+        self._lock = threading.Lock()
+        self._pending: dict[str, queue.Queue] = {}
+        self._connected_event = threading.Event()
+        self._subscribed_event = threading.Event()
+
+        client_id = f"ir-{uuid.uuid4().hex[:12]}"
+        if hasattr(mqtt, "CallbackAPIVersion"):
+            self.client = mqtt.Client(
+                callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+                client_id=client_id,
+                clean_session=True,
+                protocol=mqtt.MQTTv311,
+            )
+        else:
+            self.client = mqtt.Client(
+                client_id=client_id,
+                clean_session=True,
+                protocol=mqtt.MQTTv311,
+            )
+
+        self.client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
+        self.client.on_connect = self._on_connect
+        self.client.on_subscribe = self._on_subscribe
+        self.client.on_message = self._on_message
+
+    def _on_connect(self, client, userdata, flags, rc, properties=None):
+        if rc == 0:
+            self._connected_event.set()
+            client.subscribe(self.res_topic, qos=1)
+        else:
+            raise RuntimeError(f"MQTT connect failed with rc={rc}")
+
+    def _on_subscribe(self, client, userdata, mid, granted_qos, properties=None):
+        self._subscribed_event.set()
+
+    def _on_message(self, client, userdata, msg):
+        try:
+            plaintext = self.crypto.decrypt(msg.payload.decode("utf-8"))
+            resp = json.loads(plaintext.decode("utf-8"))
+        except Exception as exc:
+            print(f"[warn] Dropped unauthenticated/invalid response: {exc}", file=sys.stderr)
+            return
+
+        req_id = resp.get("id")
+        with self._lock:
+            q = self._pending.get(req_id)
+        if q is not None:
+            q.put(resp)
+
+    def connect(self, timeout: float = 10.0):
+        self.client.connect(self.broker, self.port, keepalive=30)
+        self.client.loop_start()
+        if not self._connected_event.wait(timeout):
+            self.close()
+            raise TimeoutError("Timed out connecting to MQTT broker")
+        if not self._subscribed_event.wait(timeout):
+            self.close()
+            raise TimeoutError("Timed out subscribing to response topic")
+
+    def close(self):
+        try:
+            self.client.disconnect()
+        except Exception:
+            pass
+        try:
+            self.client.loop_stop()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def _send_command(self, op: str, params: dict | None = None, timeout: float = 15.0) -> dict:
+        req_id = str(uuid.uuid4())
+        payload = {"id": req_id, "op": op}
+        if params:
+            payload.update(params)
+
+        q: queue.Queue = queue.Queue(maxsize=1)
+        with self._lock:
+            self._pending[req_id] = q
+
+        try:
+            encrypted = self.crypto.encrypt(json.dumps(payload).encode("utf-8"))
+            info = self.client.publish(self.cmd_topic, encrypted, qos=1)
+            info.wait_for_publish(timeout=10.0)
+            resp = q.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError(f"Timed out waiting for response to '{op}' (id={req_id})")
+        finally:
+            with self._lock:
+                self._pending.pop(req_id, None)
+
+        if not resp.get("ok", False):
+            raise RuntimeError(resp.get("error") or f"Command '{op}' failed")
+        return resp.get("data", {})
+
+    def ping(self) -> dict:
+        return self._send_command("ping")
+
+    def screenshot(self, path: str) -> tuple[int, int, str]:
+        data = self._send_command("screenshot", timeout=15.0)
+        width = int(data["width"])
+        height = int(data["height"])
+        if "png" in data:
+            raw = base64.b64decode(data["png"])
+        elif "jpeg" in data:
+            raw = base64.b64decode(data["jpeg"])
+        else:
+            raise RuntimeError("Screenshot response missing 'png' or 'jpeg' payload")
+        with open(path, "wb") as f:
+            f.write(raw)
+        print(f"Saved screenshot to {path} ({width}x{height}, {len(raw)} bytes)")
+        return width, height, path
+
+    def tap(self, x: int, y: int) -> dict:
+        return self._send_command("tap", {"x": int(x), "y": int(y)})
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, ms: int = 300) -> dict:
+        return self._send_command(
+            "swipe",
+            {"x1": int(x1), "y1": int(y1), "x2": int(x2), "y2": int(y2), "ms": int(ms)},
+        )
+
+    def text(self, s: str) -> dict:
+        return self._send_command("text", {"s": s})
+
+    def key(self, name: str) -> dict:
+        return self._send_command("key", {"name": name})
+
+    def launch(self, pkg: str) -> dict:
+        return self._send_command("launch", {"package": pkg})
+
+    def apps(self) -> list[dict]:
+        data = self._send_command("apps")
+        return data.get("apps", [])
+
+    def pull(self, path: str, dest: str) -> str:
+        data = self._send_command("file_pull", {"path": path}, timeout=20.0)
+        raw = base64.b64decode(data["base64"])
+        with open(dest, "wb") as f:
+            f.write(raw)
+        return dest
+
+    def push(self, src: str, path: str) -> dict:
+        with open(src, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        return self._send_command("file_push", {"path": path, "base64": b64}, timeout=20.0)
+
+    def shell(self, cmd: str) -> dict:
+        return self._send_command("shell", {"cmd": cmd}, timeout=35.0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Instinct Remote Desktop Client")
+    parser.add_argument("--device-id", required=True, help="16-hex-char Device ID")
+    parser.add_argument("--secret", required=True, help="32-char shared secret")
+    parser.add_argument("--host", default=BROKER_HOST, help=f"MQTT broker host (default: {BROKER_HOST})")
+    parser.add_argument("--port", type=int, default=BROKER_PORT, help=f"MQTT broker TLS port (default: {BROKER_PORT})")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("ping")
+
+    p_shot = sub.add_parser("screenshot")
+    p_shot.add_argument("out", help="Output image file path")
+
+    p_tap = sub.add_parser("tap")
+    p_tap.add_argument("x", type=int)
+    p_tap.add_argument("y", type=int)
+
+    p_swipe = sub.add_parser("swipe")
+    p_swipe.add_argument("x1", type=int)
+    p_swipe.add_argument("y1", type=int)
+    p_swipe.add_argument("x2", type=int)
+    p_swipe.add_argument("y2", type=int)
+    p_swipe.add_argument("ms", type=int, nargs="?", default=300)
+
+    p_text = sub.add_parser("text")
+    p_text.add_argument("s")
+
+    p_key = sub.add_parser("key")
+    p_key.add_argument("name", choices=["back", "home", "recents", "enter", "delete"])
+
+    p_launch = sub.add_parser("launch")
+    p_launch.add_argument("package")
+
+    sub.add_parser("apps")
+
+    p_pull = sub.add_parser("pull")
+    p_pull.add_argument("path")
+    p_pull.add_argument("dest")
+
+    p_push = sub.add_parser("push")
+    p_push.add_argument("src")
+    p_push.add_argument("path")
+
+    p_shell = sub.add_parser("shell")
+    p_shell.add_argument("cmd")
+
+    args = parser.parse_args()
+
+    with InstinctClient(args.device_id, args.secret, broker=args.host, port=args.port) as client:
+        if args.command == "ping":
+            print(json.dumps(client.ping(), indent=2))
+        elif args.command == "screenshot":
+            client.screenshot(args.out)
+        elif args.command == "tap":
+            print(json.dumps(client.tap(args.x, args.y), indent=2))
+        elif args.command == "swipe":
+            print(json.dumps(client.swipe(args.x1, args.y1, args.x2, args.y2, args.ms), indent=2))
+        elif args.command == "text":
+            print(json.dumps(client.text(args.s), indent=2))
+        elif args.command == "key":
+            print(json.dumps(client.key(args.name), indent=2))
+        elif args.command == "launch":
+            print(json.dumps(client.launch(args.package), indent=2))
+        elif args.command == "apps":
+            print(json.dumps(client.apps(), indent=2))
+        elif args.command == "pull":
+            dest = client.pull(args.path, args.dest)
+            print(f"Pulled {args.path} -> {dest}")
+        elif args.command == "push":
+            print(json.dumps(client.push(args.src, args.path), indent=2))
+        elif args.command == "shell":
+            res = client.shell(args.cmd)
+            if res.get("stdout"):
+                print(res["stdout"], end="")
+            if res.get("stderr"):
+                print(res["stderr"], end="", file=sys.stderr)
+            sys.exit(res.get("exitCode", 0))
+
+
+if __name__ == "__main__":
+    main()
